@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { createPortal } from 'react-dom';
 import {
@@ -33,10 +33,31 @@ import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmContext';
 import { FileItem } from '../types';
 
+interface ClipboardItem {
+  path: string;
+  name: string;
+  isDirectory: boolean;
+}
+
+interface ClipboardState {
+  action: 'copy' | 'move';
+  items: ClipboardItem[];
+}
+
+type ConflictResolution = 'replace' | 'replace_all' | 'skip' | 'cancel';
+
+interface PasteConflictState {
+  itemName: string;
+  message: string;
+  totalItems: number;
+  remainingCount: number;
+  resolve: (choice: ConflictResolution) => void;
+}
+
 export const AdminFiles: React.FC = () => {
   const [searchParams] = useSearchParams();
   const { isAdmin: authIsAdmin } = useAuth();
-  const { confirm, alert } = useConfirm();
+  const { alert } = useConfirm();
 
   const [isAdmin, setIsAdmin] = useState<boolean>(authIsAdmin);
   const [roots, setRoots] = useState<Array<{ name: string; path: string; isDefault?: boolean }>>([]);
@@ -50,13 +71,14 @@ export const AdminFiles: React.FC = () => {
   const [loading, setLoading] = useState(true);
 
   // Clipboard state for Copy & Move
-  const [clipboard, setClipboard] = useState<{
-    action: 'copy' | 'move';
-    sourcePath: string;
-    name: string;
-    isDirectory: boolean;
-  } | null>(null);
+  const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
   const [pasting, setPasting] = useState(false);
+  const [pasteProgress, setPasteProgress] = useState<{ current: number; total: number } | null>(null);
+  const [pasteConflict, setPasteConflict] = useState<PasteConflictState | null>(null);
+
+  // Multi-select state
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   // Editor modal state
   const [editingFile, setEditingFile] = useState<{ path: string; name: string; content: string } | null>(null);
@@ -72,6 +94,8 @@ export const AdminFiles: React.FC = () => {
 
   // Delete state
   const [deleteTarget, setDeleteTarget] = useState<FileItem | null>(null);
+  const [bulkDeleteTargets, setBulkDeleteTargets] = useState<FileItem[] | null>(null);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   // Drag and Drop Upload state
   const [isDragging, setIsDragging] = useState(false);
@@ -114,7 +138,15 @@ export const AdminFiles: React.FC = () => {
     }
   }, [searchParams, rootsLoaded]);
 
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate =
+        selectedPaths.length > 0 && selectedPaths.length < items.length;
+    }
+  }, [selectedPaths, items.length]);
+
   const loadFiles = async (targetPath: string) => {
+    setSelectedPaths([]);
     try {
       setLoading(true);
       const res = await api.get('/files/list', { params: { path: targetPath || undefined } });
@@ -131,6 +163,35 @@ export const AdminFiles: React.FC = () => {
     } finally {
       setLoading(false);
     }
+  };
+
+  const selectedItems = items.filter((item) => selectedPaths.includes(item.path));
+
+  const toggleSelectAll = () => {
+    if (items.length === 0) return;
+    if (selectedPaths.length === items.length) {
+      setSelectedPaths([]);
+    } else {
+      setSelectedPaths(items.map((item) => item.path));
+    }
+  };
+
+  const toggleSelectItem = (path: string) => {
+    setSelectedPaths((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
+    );
+  };
+
+  const handleBulkClipboard = (action: 'copy' | 'move') => {
+    if (selectedItems.length === 0) return;
+    setClipboard({
+      action,
+      items: selectedItems.map((item) => ({
+        path: item.path,
+        name: item.name,
+        isDirectory: item.isDirectory,
+      })),
+    });
   };
 
   const openItem = (item: FileItem) => {
@@ -234,60 +295,145 @@ export const AdminFiles: React.FC = () => {
     }
   };
 
-  const handlePaste = async () => {
-    if (!clipboard) return;
-    const endpoint = clipboard.action === 'copy' ? '/files/copy' : '/files/move';
-    const payload = {
-      source: clipboard.sourcePath,
-      destination: currentPath,
-    };
-
-    setPasting(true);
+  const handleBulkDelete = async () => {
+    if (!bulkDeleteTargets || bulkDeleteTargets.length === 0) return;
+    setBulkDeleting(true);
+    const errors: string[] = [];
     try {
-      await api.post(endpoint, payload);
-      await loadFiles(currentPath);
-      if (clipboard.action === 'move') {
-        setClipboard(null);
-      }
-    } catch (err: any) {
-      if (err.response?.status === 409) {
-        const result = await confirm({
-          title: 'Заменить файл или папку?',
-          message:
-            err.response?.data?.message ||
-            'Элемент с таким именем уже существует в этой папке. Заменить его?',
-          confirmText: 'Заменить',
-          cancelText: 'Отмена',
-          variant: 'warning',
-        });
-
-        if (result.confirmed) {
-          try {
-            await api.post(endpoint, { ...payload, overwrite: true });
-            await loadFiles(currentPath);
-            if (clipboard.action === 'move') {
-              setClipboard(null);
-            }
-          } catch (overwriteErr: any) {
-            await alert({
-              title: 'Ошибка замены',
-              message:
-                overwriteErr.response?.data?.message ||
-                overwriteErr.response?.data?.error ||
-                overwriteErr.message,
-              variant: 'danger',
-            });
-          }
+      for (const item of bulkDeleteTargets) {
+        try {
+          await api.delete('/files', { params: { path: item.path } });
+        } catch (err: any) {
+          errors.push(`${item.name}: ${err.response?.data?.message || err.response?.data?.error || err.message}`);
         }
-      } else {
+      }
+      setBulkDeleteTargets(null);
+      await loadFiles(currentPath);
+      if (errors.length > 0) {
         await alert({
-          title: clipboard.action === 'copy' ? 'Ошибка копирования' : 'Ошибка перемещения',
-          message: err.response?.data?.message || err.response?.data?.error || err.message,
+          title: 'Некоторые элементы не удалось удалить',
+          message: errors.slice(0, 5).join('\n'),
           variant: 'danger',
         });
       }
     } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const askPasteConflict = (
+    itemName: string,
+    message: string,
+    totalItems: number,
+    remainingCount: number
+  ): Promise<ConflictResolution> => {
+    return new Promise((resolve) => {
+      setPasteConflict({
+        itemName,
+        message,
+        totalItems,
+        remainingCount,
+        resolve,
+      });
+    });
+  };
+
+  const resolvePasteConflict = (choice: ConflictResolution) => {
+    if (!pasteConflict) return;
+    const { resolve } = pasteConflict;
+    setPasteConflict(null);
+    resolve(choice);
+  };
+
+  const handlePaste = async () => {
+    if (!clipboard || clipboard.items.length === 0) return;
+    const endpoint = clipboard.action === 'copy' ? '/files/copy' : '/files/move';
+    const itemsToPaste = [...clipboard.items];
+    const total = itemsToPaste.length;
+    const movedPaths = new Set<string>();
+    let replaceAll = false;
+    let anyChanged = false;
+
+    setPasting(true);
+    setPasteProgress({ current: 1, total });
+
+    try {
+      for (let i = 0; i < total; i++) {
+        const item = itemsToPaste[i];
+        setPasteProgress({ current: i + 1, total });
+
+        const payload = {
+          source: item.path,
+          destination: currentPath,
+        };
+
+        try {
+          await api.post(endpoint, replaceAll ? { ...payload, overwrite: true } : payload);
+          anyChanged = true;
+          if (clipboard.action === 'move') {
+            movedPaths.add(item.path);
+          }
+        } catch (err: any) {
+          if (err.response?.status === 409) {
+            const choice = await askPasteConflict(
+              item.name,
+              err.response?.data?.message ||
+                `Элемент «${item.name}» уже существует в этой папке. Заменить его?`,
+              total,
+              total - i
+            );
+
+            if (choice === 'cancel') {
+              break;
+            }
+
+            if (choice === 'skip') {
+              continue;
+            }
+
+            if (choice === 'replace_all') {
+              replaceAll = true;
+            }
+
+            try {
+              await api.post(endpoint, { ...payload, overwrite: true });
+              anyChanged = true;
+              if (clipboard.action === 'move') {
+                movedPaths.add(item.path);
+              }
+            } catch (overwriteErr: any) {
+              await alert({
+                title: 'Ошибка замены',
+                message:
+                  overwriteErr.response?.data?.message ||
+                  overwriteErr.response?.data?.error ||
+                  overwriteErr.message,
+                variant: 'danger',
+              });
+              break;
+            }
+          } else {
+            await alert({
+              title: clipboard.action === 'copy' ? 'Ошибка копирования' : 'Ошибка перемещения',
+              message: err.response?.data?.message || err.response?.data?.error || err.message,
+              variant: 'danger',
+            });
+            break;
+          }
+        }
+      }
+
+      if (clipboard.action === 'move' && movedPaths.size > 0) {
+        const remaining = clipboard.items.filter((item) => !movedPaths.has(item.path));
+        setClipboard(remaining.length > 0 ? { ...clipboard, items: remaining } : null);
+      }
+
+      if (anyChanged) {
+        await loadFiles(currentPath);
+      }
+    } finally {
       setPasting(false);
+      setPasteProgress(null);
     }
   };
 
@@ -322,7 +468,7 @@ export const AdminFiles: React.FC = () => {
   };
 
   const getFileIcon = (item: FileItem) => {
-    if (item.isDirectory) return <Folder className="w-5 h-5 text-amber-400 fill-amber-400/20" />;
+    if (item.isDirectory) return <Folder className="w-5 h-5 flex-shrink-0 text-amber-400 fill-amber-400/20" />;
     const ext = item.name.split('.').pop()?.toLowerCase();
     switch (ext) {
       case 'json':
@@ -335,27 +481,27 @@ export const AdminFiles: React.FC = () => {
       case 'conf':
       case 'service':
       case 'container':
-        return <FileCode className="w-5 h-5 text-steam-cyan" />;
+        return <FileCode className="w-5 h-5 flex-shrink-0 text-steam-cyan" />;
       case 'zip':
       case 'tar':
       case 'gz':
       case 'xz':
       case '7z':
       case 'iso':
-        return <FileArchive className="w-5 h-5 text-amber-500" />;
+        return <FileArchive className="w-5 h-5 flex-shrink-0 text-amber-500" />;
       case 'png':
       case 'jpg':
       case 'jpeg':
       case 'webp':
       case 'svg':
-        return <FileImage className="w-5 h-5 text-pink-400" />;
+        return <FileImage className="w-5 h-5 flex-shrink-0 text-pink-400" />;
       case 'txt':
       case 'log':
       case 'md':
       case 'vdf':
-        return <FileText className="w-5 h-5 text-slate-300" />;
+        return <FileText className="w-5 h-5 flex-shrink-0 text-slate-300" />;
       default:
-        return <File className="w-5 h-5 text-slate-400" />;
+        return <File className="w-5 h-5 flex-shrink-0 text-slate-400" />;
     }
   };
 
@@ -458,15 +604,25 @@ export const AdminFiles: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full sm:w-auto">
-          {clipboard && (
+          {clipboard && clipboard.items.length > 0 && (
             <button
               onClick={handlePaste}
               disabled={pasting}
               className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-steam-blue hover:bg-steam-blueHover text-white text-xs font-semibold shadow-md shadow-blue-500/20 cursor-pointer disabled:opacity-50 transition-all"
-              title={`Вставить "${clipboard.name}" в ${currentPath || '/'}`}
+              title={
+                clipboard.items.length === 1
+                  ? `Вставить "${clipboard.items[0].name}" в ${currentPath || '/'}`
+                  : `Вставить ${clipboard.items.length} эл. в ${currentPath || '/'}`
+              }
             >
               {pasting ? <Loader2 className="w-4 h-4 animate-spin" /> : <ClipboardCheck className="w-4 h-4" />}
-              <span>Вставить сюда</span>
+              <span>
+                {pasting
+                  ? pasteProgress && pasteProgress.total > 1
+                    ? `Вставка ${pasteProgress.current}/${pasteProgress.total}...`
+                    : 'Вставить сюда'
+                  : 'Вставить сюда'}
+              </span>
             </button>
           )}
 
@@ -536,21 +692,68 @@ export const AdminFiles: React.FC = () => {
       )}
 
       {/* Breadcrumb Path Bar */}
-      <div className="flex items-center gap-2 p-3 bg-steam-card border border-steam-border rounded-xl mb-6 overflow-x-auto text-xs font-mono">
+      <div className="flex items-center gap-2 p-3 bg-steam-card border border-steam-border rounded-xl mb-6 min-w-0 text-xs font-mono">
         {parentPath !== null && (
           <button
             onClick={() => loadFiles(parentPath)}
-            className="p-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white mr-1 transition-colors cursor-pointer"
+            className="p-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white mr-1 transition-colors cursor-pointer flex-shrink-0"
             title="Наверх"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
         )}
-        <span className="text-slate-400">Путь:</span>
-        <span className="text-steam-accent font-semibold">
+        <span className="text-slate-400 flex-shrink-0">Путь:</span>
+        <span className="flex-1 min-w-0 break-all text-steam-accent font-semibold">
           {(currentPath || rootPath).replace(/^\/host_root/, '') || '/'}
         </span>
       </div>
+
+      {/* Bulk Actions Toolbar */}
+      {selectedPaths.length > 0 && !loading && !uploading && (
+        <div className="mb-4 p-3 bg-steam-card/95 border border-steam-blue/40 rounded-xl shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 animate-in fade-in duration-150">
+          <div className="flex items-center justify-between sm:justify-start gap-3">
+            <span className="px-2.5 py-1 rounded-lg bg-steam-blue/20 text-steam-cyan border border-steam-blue/40 text-xs font-bold">
+              Выбрано: {selectedPaths.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedPaths([])}
+              className="text-xs text-slate-400 hover:text-white underline underline-offset-2 cursor-pointer transition-colors"
+            >
+              Снять выделение
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleBulkClipboard('copy')}
+              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-slate-200 hover:text-white border border-steam-border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Copy className="w-3.5 h-3.5 text-blue-400" />
+              <span>Копировать ({selectedPaths.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleBulkClipboard('move')}
+              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-slate-200 hover:text-white border border-steam-border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Scissors className="w-3.5 h-3.5 text-amber-400" />
+              <span>Переместить ({selectedPaths.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setBulkDeleteTargets(selectedItems)}
+              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600/30 text-red-300 hover:text-red-200 border border-red-500/40 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Удалить ({selectedPaths.length})</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Directory Content Table */}
       {loading || uploading ? (
@@ -565,119 +768,180 @@ export const AdminFiles: React.FC = () => {
         </div>
       ) : (
         <div className="bg-steam-card border border-steam-border/80 rounded-2xl overflow-hidden shadow-xl">
-          <div className="overflow-x-auto">
+          <div className="w-full max-w-full overflow-x-auto custom-scrollbar">
             <table className="w-full text-left text-sm text-slate-300">
               <thead className="bg-steam-nav text-xs uppercase text-slate-400 font-semibold border-b border-steam-border">
                 <tr>
-                  <th className="px-5 py-3.5">Имя</th>
-                  <th className="px-5 py-3.5">Размер</th>
-                  <th className="px-5 py-3.5 hidden sm:table-cell">Права</th>
-                  <th className="px-5 py-3.5 hidden md:table-cell">Изменен</th>
-                  <th className="px-5 py-3.5 text-right">Действия</th>
+                  <th className="pl-2.5 pr-1 sm:pl-5 sm:pr-2 py-3 sm:py-3.5 w-8 sm:w-10">
+                    <label className="flex items-center justify-center p-1 -m-1 cursor-pointer">
+                      <input
+                        ref={selectAllRef}
+                        type="checkbox"
+                        checked={items.length > 0 && selectedPaths.length === items.length}
+                        onChange={toggleSelectAll}
+                        aria-label="Выбрать все"
+                        className="w-4 h-4 rounded border-slate-500 bg-steam-nav text-steam-blue focus:ring-steam-cyan/40 cursor-pointer accent-steam-blue"
+                      />
+                    </label>
+                  </th>
+                  <th className="px-2.5 sm:px-5 py-3 sm:py-3.5">Имя</th>
+                  <th className="px-2.5 sm:px-5 py-3 sm:py-3.5 hidden sm:table-cell">Размер</th>
+                  <th className="px-2.5 sm:px-5 py-3 sm:py-3.5 hidden sm:table-cell">Права</th>
+                  <th className="px-2.5 sm:px-5 py-3 sm:py-3.5 hidden md:table-cell">Изменен</th>
+                  <th className="px-2.5 sm:px-5 py-3 sm:py-3.5 text-right">Действия</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-steam-border/50">
-                {items.map((item) => (
-                  <tr
-                    key={item.path}
-                    className="hover:bg-steam-cardHover/60 transition-colors group cursor-pointer"
-                    onClick={() => openItem(item)}
-                  >
-                    <td className="px-5 py-3.5 flex items-center gap-3">
-                      {getFileIcon(item)}
-                      <span className="font-medium text-slate-100 group-hover:text-steam-accent transition-colors">
-                        {item.name}
-                      </span>
-                    </td>
-                    <td className="px-5 py-3.5 font-mono text-xs text-slate-400 whitespace-nowrap">
-                      {item.isDirectory ? '—' : formatBytes(item.size)}
-                    </td>
-                    <td className="px-5 py-3.5 font-mono text-xs text-slate-400 whitespace-nowrap hidden sm:table-cell">
-                      {item.permissions}
-                    </td>
-                    <td className="px-5 py-3.5 text-xs text-slate-400 whitespace-nowrap hidden md:table-cell">
-                      {new Date(item.mtime).toLocaleString('ru-RU')}
-                    </td>
-                    <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                      <div
-                        className="flex items-center justify-end gap-1.5"
+                {items.map((item) => {
+                  const isSelected = selectedPaths.includes(item.path);
+                  const isCopied =
+                    clipboard?.action === 'copy' &&
+                    clipboard.items.some((ci) => ci.path === item.path);
+                  const isCut =
+                    clipboard?.action === 'move' &&
+                    clipboard.items.some((ci) => ci.path === item.path);
+
+                  return (
+                    <tr
+                      key={item.path}
+                      className={`transition-colors group cursor-pointer ${
+                        isSelected
+                          ? 'bg-steam-blue/10 hover:bg-steam-blue/15'
+                          : 'hover:bg-steam-cardHover/60'
+                      }`}
+                      onClick={() => openItem(item)}
+                    >
+                      <td
+                        className="pl-2.5 pr-1 sm:pl-5 sm:pr-2 py-3 sm:py-3.5 w-8 sm:w-10"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setClipboard({
-                              action: 'copy',
-                              sourcePath: item.path,
-                              name: item.name,
-                              isDirectory: item.isDirectory,
-                            })
-                          }
-                          className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                            clipboard?.sourcePath === item.path && clipboard.action === 'copy'
-                              ? 'bg-blue-500/25 text-blue-300 border border-blue-500/50 ring-1 ring-blue-500/50'
-                              : 'bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white'
-                          }`}
-                          title="Копировать"
+                        <label
+                          onClick={(e) => e.stopPropagation()}
+                          className="flex items-center justify-center p-1 -m-1 cursor-pointer"
                         >
-                          <Copy className="w-4 h-4" />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setClipboard({
-                              action: 'move',
-                              sourcePath: item.path,
-                              name: item.name,
-                              isDirectory: item.isDirectory,
-                            })
-                          }
-                          className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                            clipboard?.sourcePath === item.path && clipboard.action === 'move'
-                              ? 'bg-amber-500/25 text-amber-300 border border-amber-500/50 ring-1 ring-amber-500/50'
-                              : 'bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white'
-                          }`}
-                          title="Переместить (вырезать)"
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectItem(item.path)}
+                            onClick={(e) => e.stopPropagation()}
+                            aria-label={`Выбрать ${item.name}`}
+                            className="w-4 h-4 rounded border-slate-500 bg-steam-nav text-steam-blue focus:ring-steam-cyan/40 cursor-pointer accent-steam-blue"
+                          />
+                        </label>
+                      </td>
+                      <td className="px-2.5 sm:px-5 py-3 sm:py-3.5 min-w-0">
+                        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+                          {getFileIcon(item)}
+                          <div className="min-w-0 flex-1">
+                            <span className="block font-medium text-slate-100 group-hover:text-steam-accent transition-colors min-w-0 break-words [overflow-wrap:anywhere]">
+                              {item.name}
+                            </span>
+                            {!item.isDirectory && (
+                              <div className="sm:hidden text-[11px] font-mono text-slate-400 mt-0.5">
+                                {formatBytes(item.size)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-2.5 sm:px-5 py-3 sm:py-3.5 font-mono text-xs text-slate-400 whitespace-nowrap hidden sm:table-cell">
+                        {item.isDirectory ? '—' : formatBytes(item.size)}
+                      </td>
+                      <td className="px-2.5 sm:px-5 py-3 sm:py-3.5 font-mono text-xs text-slate-400 whitespace-nowrap hidden sm:table-cell">
+                        {item.permissions}
+                      </td>
+                      <td className="px-2.5 sm:px-5 py-3 sm:py-3.5 text-xs text-slate-400 whitespace-nowrap hidden md:table-cell">
+                        {new Date(item.mtime).toLocaleString('ru-RU')}
+                      </td>
+                      <td className="px-2.5 sm:px-5 py-3 sm:py-3.5 text-right whitespace-nowrap">
+                        <div
+                          className="flex items-center justify-end gap-1 sm:gap-1.5"
+                          onClick={(e) => e.stopPropagation()}
                         >
-                          <Scissors className="w-4 h-4" />
-                        </button>
-
-                        {!item.isDirectory && (
-                          <a
-                            href={`/api/files/download?path=${encodeURIComponent(item.path)}`}
-                            download
-                            className="p-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white transition-colors cursor-pointer"
-                            title="Скачать"
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setClipboard({
+                                action: 'copy',
+                                items: [
+                                  {
+                                    path: item.path,
+                                    name: item.name,
+                                    isDirectory: item.isDirectory,
+                                  },
+                                ],
+                              })
+                            }
+                            className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                              isCopied
+                                ? 'bg-blue-500/25 text-blue-300 border border-blue-500/50 ring-1 ring-blue-500/50'
+                                : 'bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white'
+                            }`}
+                            title="Копировать"
                           >
-                            <Download className="w-4 h-4" />
-                          </a>
-                        )}
+                            <Copy className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                          </button>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRenamingItem({ oldPath: item.path, oldName: item.name });
-                            setNewFileName(item.name);
-                          }}
-                          className="p-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white transition-colors cursor-pointer"
-                          title="Переименовать"
-                        >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setClipboard({
+                                action: 'move',
+                                items: [
+                                  {
+                                    path: item.path,
+                                    name: item.name,
+                                    isDirectory: item.isDirectory,
+                                  },
+                                ],
+                              })
+                            }
+                            className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                              isCut
+                                ? 'bg-amber-500/25 text-amber-300 border border-amber-500/50 ring-1 ring-amber-500/50'
+                                : 'bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white'
+                            }`}
+                            title="Переместить (вырезать)"
+                          >
+                            <Scissors className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                          </button>
 
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(item)}
-                          className="p-1.5 rounded-lg bg-steam-nav hover:bg-red-500/20 text-slate-300 hover:text-red-400 transition-colors cursor-pointer"
-                          title="Удалить"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          {!item.isDirectory && (
+                            <a
+                              href={`/api/files/download?path=${encodeURIComponent(item.path)}`}
+                              download
+                              className="p-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white transition-colors cursor-pointer"
+                              title="Скачать"
+                            >
+                              <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                            </a>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingItem({ oldPath: item.path, oldName: item.name });
+                              setNewFileName(item.name);
+                            }}
+                            className="p-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-slate-300 hover:text-white transition-colors cursor-pointer"
+                            title="Переименовать"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(item)}
+                            className="p-1.5 rounded-lg bg-steam-nav hover:bg-red-500/20 text-slate-300 hover:text-red-400 transition-colors cursor-pointer"
+                            title="Удалить"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -685,10 +949,10 @@ export const AdminFiles: React.FC = () => {
       )}
 
       {/* Sticky / Floating Clipboard Bar */}
-      {clipboard && (
+      {clipboard && clipboard.items.length > 0 && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-3xl z-40 animate-in slide-in-from-bottom-5 duration-200">
           <div className="bg-steam-nav/95 backdrop-blur-xl border border-steam-border/90 rounded-2xl p-3 sm:p-4 shadow-2xl shadow-black/80 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            {/* Left side: Action badge + Item name + Target */}
+            {/* Left side: Action badge + Item name/count + Target */}
             <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
               {clipboard.action === 'copy' ? (
                 <span className="px-2.5 py-1 rounded-lg text-xs font-bold uppercase tracking-wider bg-blue-500/20 text-blue-400 border border-blue-500/30 flex items-center gap-1.5 flex-shrink-0">
@@ -701,14 +965,40 @@ export const AdminFiles: React.FC = () => {
               )}
 
               <div className="flex items-center gap-1.5 min-w-0 text-xs sm:text-sm">
-                {clipboard.isDirectory ? (
-                  <Folder className="w-4 h-4 text-amber-400 flex-shrink-0" />
+                {clipboard.items.length === 1 ? (
+                  <>
+                    {clipboard.items[0].isDirectory ? (
+                      <Folder className="w-4 h-4 text-amber-400 flex-shrink-0" />
+                    ) : (
+                      <File className="w-4 h-4 text-slate-400 flex-shrink-0" />
+                    )}
+                    <span
+                      className="font-semibold text-white truncate max-w-[130px] sm:max-w-[200px]"
+                      title={clipboard.items[0].name}
+                    >
+                      {clipboard.items[0].name}
+                    </span>
+                  </>
                 ) : (
-                  <File className="w-4 h-4 text-slate-400 flex-shrink-0" />
+                  <>
+                    <span
+                      className="px-2 py-0.5 rounded-md bg-steam-card border border-steam-border text-white font-bold flex-shrink-0"
+                      title={clipboard.items.map((i) => i.name).join(', ')}
+                    >
+                      {clipboard.items.length} эл.
+                    </span>
+                    <span
+                      className="text-slate-300 truncate max-w-[110px] sm:max-w-[180px]"
+                      title={clipboard.items.map((i) => i.name).join(', ')}
+                    >
+                      {clipboard.items
+                        .slice(0, 2)
+                        .map((i) => i.name)
+                        .join(', ')}
+                      {clipboard.items.length > 2 ? '…' : ''}
+                    </span>
+                  </>
                 )}
-                <span className="font-semibold text-white truncate max-w-[130px] sm:max-w-[200px]" title={clipboard.name}>
-                  {clipboard.name}
-                </span>
                 <span className="text-slate-500 hidden sm:inline">→</span>
                 <span className="text-[11px] sm:text-xs text-slate-400 truncate max-w-[140px] sm:max-w-[220px] font-mono hidden sm:inline" title={currentPath}>
                   папка: <span className="text-steam-accent">{currentPath || '/'}</span>
@@ -725,7 +1015,13 @@ export const AdminFiles: React.FC = () => {
                 className="flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-steam-blue hover:bg-steam-blueHover text-white text-xs sm:text-sm font-bold shadow-lg shadow-blue-500/25 active:scale-95 disabled:opacity-50 transition-all cursor-pointer whitespace-nowrap"
               >
                 {pasting ? <Loader2 className="w-4 h-4 animate-spin" /> : <ClipboardCheck className="w-4 h-4" />}
-                <span>{pasting ? 'Вставка...' : 'Вставить сюда'}</span>
+                <span>
+                  {pasting
+                    ? pasteProgress && pasteProgress.total > 1
+                      ? `Вставка ${pasteProgress.current}/${pasteProgress.total}...`
+                      : 'Вставка...'
+                    : 'Вставить сюда'}
+                </span>
               </button>
 
               <button
@@ -912,6 +1208,125 @@ export const AdminFiles: React.FC = () => {
               >
                 Удалить навсегда
               </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Bulk Delete Confirmation Modal */}
+      {bulkDeleteTargets && bulkDeleteTargets.length > 0 && typeof document !== 'undefined' && createPortal(
+        <div
+          onClick={() => !bulkDeleting && setBulkDeleteTargets(null)}
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 bg-black/80 backdrop-blur-md overflow-y-auto animate-in fade-in duration-200"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md my-auto bg-steam-nav border border-steam-border/90 rounded-2xl p-5 sm:p-6 shadow-2xl text-left"
+          >
+            <h3 className="text-base font-bold text-white mb-2 flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5 text-red-400 flex-shrink-0" />
+              Массовое удаление ({bulkDeleteTargets.length})
+            </h3>
+            <p className="text-sm text-slate-300 mb-3 leading-relaxed">
+              Вы действительно хотите безвозвратно удалить выбранные элементы ({bulkDeleteTargets.length} шт.)?
+            </p>
+            <ul className="mb-5 space-y-1.5 bg-steam-card/70 border border-steam-border/80 rounded-xl p-3 text-xs text-slate-200">
+              {bulkDeleteTargets.slice(0, 5).map((item) => (
+                <li key={item.path} className="flex items-center gap-2 min-w-0">
+                  {item.isDirectory ? (
+                    <Folder className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                  ) : (
+                    <File className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                  )}
+                  <span className="truncate font-medium">{item.name}</span>
+                </li>
+              ))}
+              {bulkDeleteTargets.length > 5 && (
+                <li className="text-slate-400 pt-1 border-t border-steam-border/50">
+                  и еще {bulkDeleteTargets.length - 5}...
+                </li>
+              )}
+            </ul>
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 sm:gap-3">
+              <button
+                type="button"
+                onClick={() => setBulkDeleteTargets(null)}
+                disabled={bulkDeleting}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-300 bg-steam-card hover:bg-steam-cardHover transition-colors cursor-pointer text-center disabled:opacity-50"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={handleBulkDelete}
+                disabled={bulkDeleting}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold text-white bg-red-600 hover:bg-red-700 shadow-md shadow-red-500/20 transition-all cursor-pointer text-center disabled:opacity-50"
+              >
+                {bulkDeleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Удалить ({bulkDeleteTargets.length})</span>
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Paste Conflict Resolution Modal (409 Conflict) */}
+      {pasteConflict && typeof document !== 'undefined' && createPortal(
+        <div
+          onClick={() => resolvePasteConflict('cancel')}
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 bg-black/80 backdrop-blur-md overflow-y-auto animate-in fade-in duration-200"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md my-auto bg-steam-nav border border-amber-500/40 rounded-2xl p-5 sm:p-6 shadow-2xl text-left"
+          >
+            <h3 className="text-base font-bold text-white mb-2 flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0" />
+              Конфликт при вставке
+            </h3>
+            <p className="text-sm text-slate-300 mb-2 leading-relaxed">
+              Объект <strong className="text-white break-all">{pasteConflict.itemName}</strong> уже существует в целевой директории.
+            </p>
+            <p className="text-xs text-slate-400 mb-5 leading-relaxed">
+              {pasteConflict.message}
+            </p>
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => resolvePasteConflict('cancel')}
+                  className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-300 bg-steam-card hover:bg-steam-cardHover border border-steam-border/80 transition-colors cursor-pointer text-center"
+                >
+                  Отмена
+                </button>
+                {pasteConflict.totalItems > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => resolvePasteConflict('skip')}
+                    className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-200 bg-steam-card hover:bg-steam-cardHover border border-steam-border transition-colors cursor-pointer text-center"
+                  >
+                    Пропустить
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => resolvePasteConflict('replace')}
+                  className="px-4 py-2.5 rounded-xl text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 shadow-md shadow-amber-500/20 transition-all cursor-pointer text-center"
+                >
+                  Заменить
+                </button>
+                {pasteConflict.remainingCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => resolvePasteConflict('replace_all')}
+                    className="px-4 py-2.5 rounded-xl text-xs font-semibold text-white bg-steam-blue hover:bg-steam-blueHover shadow-md shadow-blue-500/20 transition-all cursor-pointer text-center"
+                  >
+                    Заменить все
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>,

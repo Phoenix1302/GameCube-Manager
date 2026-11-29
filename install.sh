@@ -23,7 +23,7 @@ echo " ██║  ███╗███████║██╔████╔�
 echo " ██║   ██║██╔══██║██║╚██╔╝██║██╔══╝  ██║     ██║   ██║██╔══██╗██╔══╝  "
 echo " ╚██████╔╝██║  ██║██║ ╚═╝ ██║███████╗╚██████╗╚██████╔╝██████╔╝███████╗"
 echo "  ╚═════╝ ╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝"
-echo -e "                   Steam Machine Control Center v1.2.0${NC}\n"
+echo -e "                   Steam Machine Control Center v1.2.1${NC}\n"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -261,19 +261,19 @@ cd "$SCRIPT_DIR"
 
 GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo -e "    - Target version: ${CYAN}v1.2.0${NC} (commit: ${CYAN}${GIT_COMMIT}${NC}, built: ${BUILD_DATE})"
+echo -e "    - Target version: ${CYAN}v1.2.1${NC} (commit: ${CYAN}${GIT_COMMIT}${NC}, built: ${BUILD_DATE})"
 
-echo -e "    - Building ${BOLD}gamecube-manager:1.2.0${NC} (Frontend + Backend)..."
+echo -e "    - Building ${BOLD}gamecube-manager:1.2.1${NC} (Frontend + Backend)..."
 podman build \
     --build-arg GIT_COMMIT="${GIT_COMMIT}" \
     --build-arg BUILD_DATE="${BUILD_DATE}" \
-    -t localhost/gamecube-manager:1.2.0 .
+    -t localhost/gamecube-manager:1.2.1 .
 
-echo -e "    - Building ${BOLD}gamecube-torrent:1.2.0${NC} (Headless qBittorrent)..."
-podman build -t localhost/gamecube-torrent:1.2.0 deploy/qbittorrent
+echo -e "    - Building ${BOLD}gamecube-torrent:1.2.1${NC} (Headless qBittorrent)..."
+podman build -t localhost/gamecube-torrent:1.2.1 deploy/qbittorrent
 
-echo -e "    - Building ${BOLD}gamecube-proxy:1.2.0${NC} (Nginx SSL Reverse Proxy)..."
-podman build -t localhost/gamecube-proxy:1.2.0 deploy/nginx
+echo -e "    - Building ${BOLD}gamecube-proxy:1.2.1${NC} (Nginx SSL Reverse Proxy)..."
+podman build -t localhost/gamecube-proxy:1.2.1 deploy/nginx
 
 echo -e "    ${GREEN}✔${NC} All container images built successfully."
 
@@ -310,7 +310,7 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-web
 Pod=gamecube.pod
-Image=localhost/gamecube-manager:1.2.0
+Image=localhost/gamecube-manager:1.2.1
 PodmanArgs=--pid=host
 Volume=/:/host_root:rslave
 Volume=gamecube-data:/app/backend/data:rw
@@ -344,7 +344,7 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-torrent
 Pod=gamecube.pod
-Image=localhost/gamecube-torrent:1.2.0
+Image=localhost/gamecube-torrent:1.2.1
 Volume=${DOWNLOADS_DIR}:/downloads:rw
 Volume=gamecube-torrent-config:/config:rw
 ${GAME_DATA_VOL}
@@ -369,7 +369,7 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-proxy
 Pod=gamecube.pod
-Image=localhost/gamecube-proxy:1.2.0
+Image=localhost/gamecube-proxy:1.2.1
 Volume=gamecube-certs:/etc/nginx/certs:rw
 
 [Service]
@@ -419,7 +419,7 @@ for i in {1..30}; do
     sleep 1
 done
 
-BUILT_IMG_ID="$(podman image inspect --format '{{.Id}}' localhost/gamecube-manager:1.2.0 2>/dev/null || true)"
+BUILT_IMG_ID="$(podman image inspect --format '{{.Id}}' localhost/gamecube-manager:1.2.1 2>/dev/null || true)"
 RUNNING_IMG_ID="$(podman inspect --format '{{.Image}}' gamecube-web 2>/dev/null || true)"
 
 if [ -n "$BUILT_IMG_ID" ] && [ -n "$RUNNING_IMG_ID" ] && [ "$BUILT_IMG_ID" != "$RUNNING_IMG_ID" ]; then
