@@ -383,9 +383,11 @@ echo -e "    ${GREEN}✔${NC} System-wide Quadlets installed to: ${CYAN}${QUADLE
 
 # 7. Clean Stop, Reload and Start Service
 echo -e "\n${BLUE}==>${NC} ${BOLD}7. Recreating GameCube-Manager pod with fresh images...${NC}"
-systemctl stop gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service >/dev/null 2>&1 || true
+systemctl stop gamecube-web.service gamecube-torrent.service gamecube-proxy.service gamecube-pod.service >/dev/null 2>&1 || true
 podman rm -f gamecube-web gamecube-proxy gamecube-torrent >/dev/null 2>&1 || true
 podman pod rm -f gamecube-pod >/dev/null 2>&1 || true
+systemctl reset-failed gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service >/dev/null 2>&1 || true
+sleep 1
 
 if ! systemctl daemon-reload; then
     echo -e "${RED}[ERROR]${NC} Failed to run 'systemctl daemon-reload'."
@@ -393,9 +395,15 @@ if ! systemctl daemon-reload; then
 fi
 
 if ! systemctl start gamecube-pod.service; then
-    echo -e "${RED}[ERROR]${NC} Failed to start gamecube-pod.service."
-    systemctl status gamecube-pod.service --no-pager || true
-    exit 1
+    # Quadlet podman --replace can occasionally race with systemd; give it a moment and check/retry once
+    sleep 2
+    if ! systemctl is-active --quiet gamecube-pod.service; then
+        systemctl start gamecube-pod.service || {
+            echo -e "${RED}[ERROR]${NC} Failed to start gamecube-pod.service."
+            systemctl status gamecube-pod.service --no-pager || true
+            exit 1
+        }
+    fi
 fi
 
 # 8. Health & Build Verification
