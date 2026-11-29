@@ -5,7 +5,8 @@ RUN apk add --no-cache \
     bash \
     curl \
     tzdata \
-    ca-certificates
+    ca-certificates \
+    su-exec
 
 RUN mkdir -p /config /downloads /defaults
 

@@ -8,21 +8,28 @@
 
 set -euo pipefail
 
-CURRENT_USER="$(whoami)"
-USER_HOME="${HOME:-/home/${CURRENT_USER}}"
-QUADLET_DIR="${USER_HOME}/.config/containers/systemd"
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo bash "$0" "$@"
+fi
 
-echo "==> Stopping GameCube-Manager systemd service..."
-systemctl --user stop gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service || true
+echo "==> Stopping system-wide GameCube-Manager systemd service..."
+systemctl stop gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service 2>/dev/null || true
 
-echo "==> Removing Quadlets..."
-rm -f "${QUADLET_DIR}/gamecube.pod" \
-      "${QUADLET_DIR}/gamecube-web.container" \
-      "${QUADLET_DIR}/gamecube-torrent.container" \
-      "${QUADLET_DIR}/gamecube-proxy.container"
+echo "==> Removing system-wide Quadlets (/etc/containers/systemd)..."
+rm -f /etc/containers/systemd/gamecube.pod \
+      /etc/containers/systemd/gamecube-web.container \
+      /etc/containers/systemd/gamecube-torrent.container \
+      /etc/containers/systemd/gamecube-proxy.container
+
+echo "==> Removing any legacy user-level Quadlets..."
+for home_dir in /home/* /root; do
+    if [ -d "${home_dir}/.config/containers/systemd" ]; then
+        rm -f "${home_dir}/.config/containers/systemd/gamecube"* 2>/dev/null || true
+    fi
+done
 
 echo "==> Reloading systemd..."
-systemctl --user daemon-reload
+systemctl daemon-reload
 
 echo "==> Stopping and cleaning up any remaining Podman containers..."
 if command -v podman >/dev/null 2>&1; then

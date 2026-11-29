@@ -27,48 +27,45 @@ echo -e "                   Steam Machine Control Center v1.2.0${NC}\n"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Detect the target non-root desktop user (even if run via sudo)
+# Require root privileges for system-wide systemd & Podman setup
+if [ "$(id -u)" -ne 0 ]; then
+    echo -e "${YELLOW}!${NC} System-wide installation requires root privileges. Elevating with sudo..."
+    exec sudo bash "$0" "$@"
+fi
+
+# Detect the target non-root desktop user (Steam runs as this user, e.g. 'gamecube')
 CURRENT_USER="${SUDO_USER:-}"
-if [ -z "$CURRENT_USER" ] || [ "$CURRENT_USER" = "root" ]; then
-    CURRENT_USER="$(whoami)"
-fi
-if [ "$CURRENT_USER" = "root" ]; then
-    CURRENT_USER=$(who 2>/dev/null | awk '{print $1}' | head -n1 || true)
-fi
 if [ -z "$CURRENT_USER" ] || [ "$CURRENT_USER" = "root" ]; then
     if [ -d "/home/gamecube" ]; then
         CURRENT_USER="gamecube"
     elif [ -d "/home/deck" ]; then
         CURRENT_USER="deck"
     else
-        CURRENT_USER=$(ls -1 /home 2>/dev/null | head -n1 || echo "gamecube")
+        CURRENT_USER=$(who 2>/dev/null | awk '{print $1}' | head -n1 || true)
+        [ -z "$CURRENT_USER" ] || [ "$CURRENT_USER" = "root" ] && CURRENT_USER=$(ls -1 /home 2>/dev/null | head -n1 || echo "gamecube")
     fi
 fi
 
 TARGET_UID="$(id -u "$CURRENT_USER" 2>/dev/null || echo "1000")"
+TARGET_GID="$(id -g "$CURRENT_USER" 2>/dev/null || echo "1000")"
 USER_HOME="$(eval echo "~$CURRENT_USER")"
 
-# Clean up any accidental root-level quadlets that cause port conflicts
-if [ -d "/root/.config/containers/systemd" ]; then
-    rm -f /root/.config/containers/systemd/gamecube* 2>/dev/null || true
+# Clean up any legacy rootless / user-level quadlets that cause port conflicts
+for legacy_dir in "${USER_HOME}/.config/containers/systemd" "/root/.config/containers/systemd"; do
+    if [ -d "$legacy_dir" ]; then
+        rm -f "${legacy_dir}/gamecube"* 2>/dev/null || true
+    fi
+done
+
+# Stop legacy rootless pod if it was previously running under CURRENT_USER
+if [ "$CURRENT_USER" != "root" ] && [ -S "/run/user/${TARGET_UID}/bus" ]; then
+    sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
+        systemctl --user stop gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service >/dev/null 2>&1 || true
+    sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" \
+        podman pod rm -f gamecube-pod >/dev/null 2>&1 || true
 fi
-
-user_cmd() {
-    if [ "$(id -u)" -eq 0 ] && [ "$CURRENT_USER" != "root" ]; then
-        sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" "$@"
-    else
-        "$@"
-    fi
-}
-
-user_systemctl() {
-    if [ "$(id -u)" -eq 0 ] && [ "$CURRENT_USER" != "root" ]; then
-        sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" systemctl --user "$@" 2>/dev/null \
-        || systemctl --machine="${CURRENT_USER}@.host" --user "$@" 2>/dev/null
-    else
-        systemctl --user "$@"
-    fi
-}
 
 # 1. Prerequisites Check
 echo -e "${BLUE}==>${NC} ${BOLD}1. Checking prerequisites...${NC}"
@@ -84,20 +81,10 @@ if ! command -v systemctl >/dev/null 2>&1; then
     echo -e "${RED}[ERROR]${NC} systemd is required for Quadlet auto-start."
     exit 1
 fi
-echo -e "    ${GREEN}✔${NC} systemd user session active"
+echo -e "    ${GREEN}✔${NC} systemd active (system-wide mode)"
 
-# 2. Port Permissions (sysctl for 80/443 in rootless Podman)
-echo -e "\n${BLUE}==>${NC} ${BOLD}2. Configuring rootless port permissions (ports 80 & 443)...${NC}"
-UNPRIV_START="$(sysctl -n net.ipv4.ip_unprivileged_port_start 2>/dev/null || echo 1024)"
-if [ "$UNPRIV_START" -gt 80 ]; then
-    echo -e "    ${YELLOW}!${NC} Rootless containers currently require ports >= ${UNPRIV_START}."
-    echo -e "    Configuring net.ipv4.ip_unprivileged_port_start=80 via sudo..."
-    echo "net.ipv4.ip_unprivileged_port_start=80" | sudo tee /etc/sysctl.d/99-gamecube-ports.conf >/dev/null
-    sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80 >/dev/null
-    echo -e "    ${GREEN}✔${NC} Ports 80 and 443 are now available for rootless Podman."
-else
-    echo -e "    ${GREEN}✔${NC} Port permissions already allow ports 80/443 (start: ${UNPRIV_START})."
-fi
+# 2. System-wide Podman & Desktop User Info
+echo -e "\n${BLUE}==>${NC} ${BOLD}2. Configuring system-wide environment (Steam user: ${CURRENT_USER}, UID: ${TARGET_UID})...${NC}"
 
 # 3. Firewalld Check & Open Ports
 if command -v firewall-cmd >/dev/null 2>&1 && sudo systemctl is-active --quiet firewalld; then
@@ -268,12 +255,8 @@ fi
 mkdir -p "$GAMES_DIR"
 echo -e "    ${GREEN}✔${NC} Third-party Games folder: ${CYAN}${GAMES_DIR}${NC}"
 
-# User systemd lingering (ensures containers start on system boot without requiring GUI login)
-loginctl enable-linger "$CURRENT_USER" >/dev/null 2>&1 || true
-echo -e "    ${GREEN}✔${NC} Enabled systemd lingering for user ${CURRENT_USER} (runs on boot)"
-
 # 5. Build Container Images
-echo -e "\n${BLUE}==>${NC} ${BOLD}5. Building container images...${NC}"
+echo -e "\n${BLUE}==>${NC} ${BOLD}5. Building system-wide container images...${NC}"
 cd "$SCRIPT_DIR"
 
 GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
@@ -281,22 +264,22 @@ BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo -e "    - Target version: ${CYAN}v1.2.0${NC} (commit: ${CYAN}${GIT_COMMIT}${NC}, built: ${BUILD_DATE})"
 
 echo -e "    - Building ${BOLD}gamecube-manager:1.2.0${NC} (Frontend + Backend)..."
-user_cmd podman build \
+podman build \
     --build-arg GIT_COMMIT="${GIT_COMMIT}" \
     --build-arg BUILD_DATE="${BUILD_DATE}" \
     -t localhost/gamecube-manager:1.2.0 .
 
 echo -e "    - Building ${BOLD}gamecube-torrent:1.2.0${NC} (Headless qBittorrent)..."
-user_cmd podman build -t localhost/gamecube-torrent:1.2.0 deploy/qbittorrent
+podman build -t localhost/gamecube-torrent:1.2.0 deploy/qbittorrent
 
 echo -e "    - Building ${BOLD}gamecube-proxy:1.2.0${NC} (Nginx SSL Reverse Proxy)..."
-user_cmd podman build -t localhost/gamecube-proxy:1.2.0 deploy/nginx
+podman build -t localhost/gamecube-proxy:1.2.0 deploy/nginx
 
 echo -e "    ${GREEN}✔${NC} All container images built successfully."
 
-# 6. Install Systemd Quadlets
-echo -e "\n${BLUE}==>${NC} ${BOLD}6. Installing systemd Quadlets for automatic startup...${NC}"
-QUADLET_DIR="${USER_HOME}/.config/containers/systemd"
+# 6. Install Systemd Quadlets (System-wide: /etc/containers/systemd)
+echo -e "\n${BLUE}==>${NC} ${BOLD}6. Installing system-wide systemd Quadlets...${NC}"
+QUADLET_DIR="/etc/containers/systemd"
 mkdir -p "$QUADLET_DIR"
 
 # Pod definition
@@ -314,7 +297,7 @@ PublishPort=6882:6882
 PublishPort=6882:6882/udp
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
 EOF
 
 # Web application container
@@ -339,6 +322,8 @@ Environment=HOST_ROOT=/host_root
 Environment=STEAM_USERDATA_PATH=/host_root${STEAM_USERDATA}
 Environment=STEAM_LIBRARY_PATH=/host_root${STEAM_LIBRARY}
 Environment=CUSTOM_GAMES_PATH=${GAMES_DIR}
+Environment=STEAM_UID=${TARGET_UID}
+Environment=STEAM_GID=${TARGET_GID}
 Environment=QBITTORRENT_URL=http://127.0.0.1:8085
 SecurityLabelDisable=true
 
@@ -346,10 +331,10 @@ SecurityLabelDisable=true
 Restart=always
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
 EOF
 
-# Torrent container
+# Torrent container (runs qbittorrent-nox as ${CURRENT_USER} UID/GID so downloads stay owned by Steam user)
 cat << EOF > "${QUADLET_DIR}/gamecube-torrent.container"
 [Unit]
 Description=GameCube-Manager Headless qBittorrent Container
@@ -363,13 +348,15 @@ Image=localhost/gamecube-torrent:1.2.0
 Volume=${DOWNLOADS_DIR}:/downloads:rw
 Volume=gamecube-torrent-config:/config:rw
 ${GAME_DATA_VOL}
+Environment=PUID=${TARGET_UID}
+Environment=PGID=${TARGET_GID}
 SecurityLabelDisable=true
 
 [Service]
 Restart=always
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
 EOF
 
 # Nginx SSL Proxy container
@@ -389,31 +376,25 @@ Volume=gamecube-certs:/etc/nginx/certs:rw
 Restart=always
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
 EOF
 
-echo -e "    ${GREEN}✔${NC} Quadlets installed to: ${CYAN}${QUADLET_DIR}${NC}"
-chown -R "${CURRENT_USER}:${CURRENT_USER}" "${USER_HOME}/.config/containers" 2>/dev/null || true
+echo -e "    ${GREEN}✔${NC} System-wide Quadlets installed to: ${CYAN}${QUADLET_DIR}${NC}"
 
 # 7. Clean Stop, Reload and Start Service
 echo -e "\n${BLUE}==>${NC} ${BOLD}7. Recreating GameCube-Manager pod with fresh images...${NC}"
-user_systemctl stop gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service >/dev/null 2>&1 || true
-user_cmd podman rm -f gamecube-web gamecube-proxy gamecube-torrent >/dev/null 2>&1 || true
-user_cmd podman pod rm -f gamecube-pod >/dev/null 2>&1 || true
+systemctl stop gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service >/dev/null 2>&1 || true
+podman rm -f gamecube-web gamecube-proxy gamecube-torrent >/dev/null 2>&1 || true
+podman pod rm -f gamecube-pod >/dev/null 2>&1 || true
 
-if [ "$(id -u)" -eq 0 ]; then
-    podman rm -f gamecube-web gamecube-proxy gamecube-torrent >/dev/null 2>&1 || true
-    podman pod rm -f gamecube-pod >/dev/null 2>&1 || true
-fi
-
-if ! user_systemctl daemon-reload; then
-    echo -e "${RED}[ERROR]${NC} Failed to run 'systemctl --user daemon-reload' for user ${CURRENT_USER}."
-    echo "Ensure systemd user session / lingering is active: loginctl enable-linger ${CURRENT_USER}"
+if ! systemctl daemon-reload; then
+    echo -e "${RED}[ERROR]${NC} Failed to run 'systemctl daemon-reload'."
     exit 1
 fi
 
-if ! user_systemctl start gamecube-pod.service; then
-    echo -e "${RED}[ERROR]${NC} Failed to start gamecube-pod.service for user ${CURRENT_USER}."
+if ! systemctl start gamecube-pod.service; then
+    echo -e "${RED}[ERROR]${NC} Failed to start gamecube-pod.service."
+    systemctl status gamecube-pod.service --no-pager || true
     exit 1
 fi
 
@@ -430,8 +411,8 @@ for i in {1..30}; do
     sleep 1
 done
 
-BUILT_IMG_ID="$(user_cmd podman image inspect --format '{{.Id}}' localhost/gamecube-manager:1.2.0 2>/dev/null || true)"
-RUNNING_IMG_ID="$(user_cmd podman inspect --format '{{.Image}}' gamecube-web 2>/dev/null || true)"
+BUILT_IMG_ID="$(podman image inspect --format '{{.Id}}' localhost/gamecube-manager:1.2.0 2>/dev/null || true)"
+RUNNING_IMG_ID="$(podman inspect --format '{{.Image}}' gamecube-web 2>/dev/null || true)"
 
 if [ -n "$BUILT_IMG_ID" ] && [ -n "$RUNNING_IMG_ID" ] && [ "$BUILT_IMG_ID" != "$RUNNING_IMG_ID" ]; then
     echo -e "${RED}[ERROR]${NC} Running container image (${RUNNING_IMG_ID}) does not match built image (${BUILT_IMG_ID})!"
@@ -447,7 +428,7 @@ if [ "$HEALTHY" = true ] && [ "$GIT_COMMIT" != "unknown" ]; then
 fi
 
 # Clean up old dangling images from previous builds
-user_cmd podman image prune -f >/dev/null 2>&1 || true
+podman image prune -f >/dev/null 2>&1 || true
 
 LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")"
 
@@ -461,14 +442,14 @@ fi
 echo -e "${GREEN}==========================================================================${NC}"
 echo -e "  • Web Portal (Локальная сеть / LAN): ${BOLD}${CYAN}http://${LAN_IP}${NC}  (HTTP порт 80, без предупреждений SSL)"
 echo -e "  • Web Portal (Внешний доступ / WAN):  ${BOLD}https://${LAN_IP}${NC} (HTTPS порт 443, авторедирект извне)"
-echo -e "  • Torrent Downloads:  ${BOLD}${DOWNLOADS_DIR}${NC}"
-echo -e "  • Steam Userdata:     ${BOLD}${STEAM_USERDATA}${NC}"
+echo -e "  • Torrent Downloads:  ${BOLD}${DOWNLOADS_DIR}${NC} (UID/GID: ${TARGET_UID}:${TARGET_GID})"
+echo -e "  • Steam Userdata:     ${BOLD}${STEAM_USERDATA}${NC} (User: ${CURRENT_USER})"
 echo ""
-echo -e "  ${BOLD}Управление сервисом (systemd):${NC}"
-echo -e "    - Статус:     ${CYAN}systemctl --user status gamecube-pod.service${NC}"
-echo -e "    - Перезапуск: ${CYAN}systemctl --user restart gamecube-pod.service${NC}"
-echo -e "    - Остановка:  ${CYAN}systemctl --user stop gamecube-pod.service${NC}"
-echo -e "    - Логи:       ${CYAN}journalctl --user -u gamecube-web.service -f${NC}"
+echo -e "  ${BOLD}Управление сервисом (системный systemd):${NC}"
+echo -e "    - Статус:     ${CYAN}sudo systemctl status gamecube-pod.service${NC}"
+echo -e "    - Перезапуск: ${CYAN}sudo systemctl restart gamecube-pod.service${NC}"
+echo -e "    - Остановка:  ${CYAN}sudo systemctl stop gamecube-pod.service${NC}"
+echo -e "    - Логи:       ${CYAN}sudo journalctl -u gamecube-web.service -f${NC}"
 echo -e "${GREEN}==========================================================================${NC}"
 echo -e "  👉 Откройте в браузере: ${BOLD}${CYAN}https://${LAN_IP}/setup${NC} для создания администратора."
 echo -e "${GREEN}==========================================================================${NC}\n"

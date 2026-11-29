@@ -74,6 +74,47 @@ export function toInternalPath(p: string): string {
   return p;
 }
 
+/**
+ * Preserves host desktop user (e.g. 'gamecube') ownership when backend runs as root in system container
+ */
+function preserveSteamOwnership(targetPath: string, referenceDir?: string): void {
+  if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() !== 0)) {
+    return;
+  }
+  try {
+    let uid = process.env.STEAM_UID ? parseInt(process.env.STEAM_UID, 10) : NaN;
+    let gid = process.env.STEAM_GID ? parseInt(process.env.STEAM_GID, 10) : NaN;
+    if ((isNaN(uid) || isNaN(gid)) && referenceDir && fs.existsSync(referenceDir)) {
+      const st = fs.statSync(referenceDir);
+      uid = st.uid;
+      gid = st.gid;
+    }
+    if ((isNaN(uid) || isNaN(gid))) {
+      const userdata = getSteamUserdataDir();
+      if (userdata && fs.existsSync(userdata)) {
+        const st = fs.statSync(userdata);
+        uid = st.uid;
+        gid = st.gid;
+      }
+    }
+    if (!isNaN(uid) && !isNaN(gid) && uid > 0 && fs.existsSync(targetPath)) {
+      fs.chownSync(targetPath, uid, gid);
+    }
+  } catch {}
+}
+
+function ensureSteamDirSync(dirPath: string, referenceDir?: string): void {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+    preserveSteamOwnership(dirPath, referenceDir);
+  }
+}
+
+function writeSteamFileSync(filePath: string, data: Buffer | string, referenceDir?: string): void {
+  fs.writeFileSync(filePath, data);
+  preserveSteamOwnership(filePath, referenceDir);
+}
+
 // Set of official Steam / Valve utility & runtime AppIDs to exclude from game list
 const STEAM_TOOL_APPIDS = new Set<number>([
   1070560, // Steam Linux Runtime
@@ -923,15 +964,11 @@ async function saveArtworkToSteamGrid(
     if (res.status === 200 && res.data && res.data.length > 0) {
       const buf = Buffer.from(res.data);
       for (const dir of dirs) {
-        if (!fs.existsSync(dir)) {
-          try {
-            fs.mkdirSync(dir, { recursive: true });
-          } catch {}
-        }
+        ensureSteamDirSync(dir);
         for (const ext of ['.png', '.jpg']) {
           try {
-            fs.writeFileSync(path.join(dir, `${shortId}${baseSuffix}${ext}`), buf);
-            fs.writeFileSync(path.join(dir, `${longId}${baseSuffix}${ext}`), buf);
+            writeSteamFileSync(path.join(dir, `${shortId}${baseSuffix}${ext}`), buf, dir);
+            writeSteamFileSync(path.join(dir, `${longId}${baseSuffix}${ext}`), buf, dir);
           } catch {}
         }
       }
@@ -1200,12 +1237,8 @@ async function autoCreateShortcut(params: {
   // 2. Write shortcut to EVERY discovered Steam user directory
   for (const steamPaths of allUserDirs) {
     try {
-      if (!fs.existsSync(steamPaths.configDir)) {
-        fs.mkdirSync(steamPaths.configDir, { recursive: true });
-      }
-      if (!fs.existsSync(steamPaths.gridDir)) {
-        fs.mkdirSync(steamPaths.gridDir, { recursive: true });
-      }
+      ensureSteamDirSync(steamPaths.configDir, steamPaths.userDir);
+      ensureSteamDirSync(steamPaths.gridDir, steamPaths.userDir);
 
       let parsed: Record<string, any> = { shortcuts: {} };
       if (fs.existsSync(steamPaths.shortcutsFile)) {
@@ -1214,6 +1247,7 @@ async function autoCreateShortcut(params: {
           parsed = parseBinaryVdf(buf);
           if (!parsed.shortcuts) parsed.shortcuts = {};
           fs.copyFileSync(steamPaths.shortcutsFile, `${steamPaths.shortcutsFile}.bak`);
+          preserveSteamOwnership(`${steamPaths.shortcutsFile}.bak`, steamPaths.userDir);
         } catch (err) {
           console.warn(`[Steam] Could not parse existing shortcuts.vdf for user ${steamPaths.userId}, starting fresh`);
         }
@@ -1229,7 +1263,7 @@ async function autoCreateShortcut(params: {
 
       const targetKey = existingKey || String(Object.keys(parsed.shortcuts).length);
       parsed.shortcuts[targetKey] = newShortcut;
-      fs.writeFileSync(steamPaths.shortcutsFile, serializeBinaryVdf(parsed));
+      writeSteamFileSync(steamPaths.shortcutsFile, serializeBinaryVdf(parsed), steamPaths.userDir);
     } catch (err: any) {
       console.warn(`[Steam] Failed to write shortcuts.vdf for user ${steamPaths.userId}:`, err.message);
     }
@@ -2086,9 +2120,7 @@ export async function steamRoutes(fastify: FastifyInstance) {
     if (!fs.existsSync(steamPaths.configDir)) {
       fs.mkdirSync(steamPaths.configDir, { recursive: true });
     }
-    if (!fs.existsSync(steamPaths.gridDir)) {
-      fs.mkdirSync(steamPaths.gridDir, { recursive: true });
-    }
+    ensureSteamDirSync(steamPaths.gridDir, steamPaths.userDir);
 
     let parsed: Record<string, any> = { shortcuts: {} };
     if (fs.existsSync(steamPaths.shortcutsFile)) {
@@ -2139,7 +2171,8 @@ export async function steamRoutes(fastify: FastifyInstance) {
     parsed.shortcuts[String(existingIndex)] = newShortcut;
 
     const newBuffer = serializeBinaryVdf(parsed);
-    fs.writeFileSync(steamPaths.shortcutsFile, newBuffer);
+    ensureSteamDirSync(steamPaths.configDir, steamPaths.userDir);
+    writeSteamFileSync(steamPaths.shortcutsFile, newBuffer, steamPaths.userDir);
 
     // Apply Proton compatibility mapping
     applyCompatToolMapping(appId, chosenTool);
@@ -2523,9 +2556,7 @@ export async function steamRoutes(fastify: FastifyInstance) {
       return reply.status(404).send({ error: 'Steam userdata directory not found.' });
     }
 
-    if (!fs.existsSync(steamPaths.gridDir)) {
-      fs.mkdirSync(steamPaths.gridDir, { recursive: true });
-    }
+    ensureSteamDirSync(steamPaths.gridDir, steamPaths.userDir);
 
     // Determine target filename based on Valve's grid convention:
     // poster (600x900): <appId>p.png
@@ -2561,6 +2592,7 @@ export async function steamRoutes(fastify: FastifyInstance) {
       });
 
       await pipeline(response.data, fs.createWriteStream(destPath));
+      preserveSteamOwnership(destPath, steamPaths.userDir);
 
       return {
         message: 'Artwork saved to Steam grid directory',
