@@ -22,10 +22,15 @@ RUN npm run build
 # Copy built frontend into dist folder
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
+ARG GIT_COMMIT=unknown
+ARG BUILD_DATE=unknown
+
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV HOST=0.0.0.0
 ENV HOST_ROOT=/host_root
+ENV GIT_COMMIT=${GIT_COMMIT}
+ENV BUILD_DATE=${BUILD_DATE}
 
 EXPOSE 3000
 

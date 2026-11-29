@@ -23,7 +23,7 @@ echo " ██║  ███╗███████║██╔████╔�
 echo " ██║   ██║██╔══██║██║╚██╔╝██║██╔══╝  ██║     ██║   ██║██╔══██╗██╔══╝  "
 echo " ╚██████╔╝██║  ██║██║ ╚═╝ ██║███████╗╚██████╗╚██████╔╝██████╔╝███████╗"
 echo "  ╚═════╝ ╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝"
-echo -e "                   Steam Machine Control Center v1.1.1${NC}\n"
+echo -e "                   Steam Machine Control Center v1.2.0${NC}\n"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -64,10 +64,9 @@ user_cmd() {
 user_systemctl() {
     if [ "$(id -u)" -eq 0 ] && [ "$CURRENT_USER" != "root" ]; then
         sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" systemctl --user "$@" 2>/dev/null \
-        || systemctl --machine="${CURRENT_USER}@.host" --user "$@" 2>/dev/null \
-        || true
+        || systemctl --machine="${CURRENT_USER}@.host" --user "$@" 2>/dev/null
     else
-        systemctl --user "$@" 2>/dev/null || true
+        systemctl --user "$@"
     fi
 }
 
@@ -277,14 +276,21 @@ echo -e "    ${GREEN}✔${NC} Enabled systemd lingering for user ${CURRENT_USER}
 echo -e "\n${BLUE}==>${NC} ${BOLD}5. Building container images...${NC}"
 cd "$SCRIPT_DIR"
 
-echo -e "    - Building ${BOLD}gamecube-manager:1.1.1${NC} (Frontend + Backend)..."
-user_cmd podman build -t localhost/gamecube-manager:1.1.1 .
+GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo -e "    - Target version: ${CYAN}v1.2.0${NC} (commit: ${CYAN}${GIT_COMMIT}${NC}, built: ${BUILD_DATE})"
 
-echo -e "    - Building ${BOLD}gamecube-torrent:1.1.1${NC} (Headless qBittorrent)..."
-user_cmd podman build -t localhost/gamecube-torrent:1.1.1 deploy/qbittorrent
+echo -e "    - Building ${BOLD}gamecube-manager:1.2.0${NC} (Frontend + Backend)..."
+user_cmd podman build \
+    --build-arg GIT_COMMIT="${GIT_COMMIT}" \
+    --build-arg BUILD_DATE="${BUILD_DATE}" \
+    -t localhost/gamecube-manager:1.2.0 .
 
-echo -e "    - Building ${BOLD}gamecube-proxy:1.1.1${NC} (Nginx SSL Reverse Proxy)..."
-user_cmd podman build -t localhost/gamecube-proxy:1.1.1 deploy/nginx
+echo -e "    - Building ${BOLD}gamecube-torrent:1.2.0${NC} (Headless qBittorrent)..."
+user_cmd podman build -t localhost/gamecube-torrent:1.2.0 deploy/qbittorrent
+
+echo -e "    - Building ${BOLD}gamecube-proxy:1.2.0${NC} (Nginx SSL Reverse Proxy)..."
+user_cmd podman build -t localhost/gamecube-proxy:1.2.0 deploy/nginx
 
 echo -e "    ${GREEN}✔${NC} All container images built successfully."
 
@@ -321,7 +327,7 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-web
 Pod=gamecube.pod
-Image=localhost/gamecube-manager:1.1.1
+Image=localhost/gamecube-manager:1.2.0
 PodmanArgs=--pid=host
 Volume=/:/host_root:rslave
 Volume=gamecube-data:/app/backend/data:rw
@@ -353,7 +359,7 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-torrent
 Pod=gamecube.pod
-Image=localhost/gamecube-torrent:1.1.1
+Image=localhost/gamecube-torrent:1.2.0
 Volume=${DOWNLOADS_DIR}:/downloads:rw
 Volume=gamecube-torrent-config:/config:rw
 ${GAME_DATA_VOL}
@@ -376,7 +382,7 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-proxy
 Pod=gamecube.pod
-Image=localhost/gamecube-proxy:1.1.1
+Image=localhost/gamecube-proxy:1.2.0
 Volume=gamecube-certs:/etc/nginx/certs:rw
 
 [Service]
@@ -389,22 +395,59 @@ EOF
 echo -e "    ${GREEN}✔${NC} Quadlets installed to: ${CYAN}${QUADLET_DIR}${NC}"
 chown -R "${CURRENT_USER}:${CURRENT_USER}" "${USER_HOME}/.config/containers" 2>/dev/null || true
 
-# 7. Reload and Start Service
-echo -e "\n${BLUE}==>${NC} ${BOLD}7. Starting GameCube-Manager service...${NC}"
-user_systemctl daemon-reload
-user_systemctl restart gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service || \
-user_systemctl start gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service
+# 7. Clean Stop, Reload and Start Service
+echo -e "\n${BLUE}==>${NC} ${BOLD}7. Recreating GameCube-Manager pod with fresh images...${NC}"
+user_systemctl stop gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service >/dev/null 2>&1 || true
+user_cmd podman rm -f gamecube-web gamecube-proxy gamecube-torrent >/dev/null 2>&1 || true
+user_cmd podman pod rm -f gamecube-pod >/dev/null 2>&1 || true
 
-# 8. Health Verification
+if [ "$(id -u)" -eq 0 ]; then
+    podman rm -f gamecube-web gamecube-proxy gamecube-torrent >/dev/null 2>&1 || true
+    podman pod rm -f gamecube-pod >/dev/null 2>&1 || true
+fi
+
+if ! user_systemctl daemon-reload; then
+    echo -e "${RED}[ERROR]${NC} Failed to run 'systemctl --user daemon-reload' for user ${CURRENT_USER}."
+    echo "Ensure systemd user session / lingering is active: loginctl enable-linger ${CURRENT_USER}"
+    exit 1
+fi
+
+if ! user_systemctl start gamecube-pod.service; then
+    echo -e "${RED}[ERROR]${NC} Failed to start gamecube-pod.service for user ${CURRENT_USER}."
+    exit 1
+fi
+
+# 8. Health & Build Verification
 echo -e "    Waiting for services to initialize..."
 HEALTHY=false
-for i in {1..20}; do
-    if curl -skL --fail "http://127.0.0.1/api/auth/setup-status" >/dev/null 2>&1 || curl -skL --fail "https://127.0.0.1/api/auth/setup-status" >/dev/null 2>&1; then
+HEALTH_JSON=""
+for i in {1..30}; do
+    HEALTH_JSON="$(curl -skL --fail "http://127.0.0.1/api/health" 2>/dev/null || curl -skL --fail "https://127.0.0.1/api/health" 2>/dev/null || true)"
+    if [ -n "$HEALTH_JSON" ]; then
         HEALTHY=true
         break
     fi
     sleep 1
 done
+
+BUILT_IMG_ID="$(user_cmd podman image inspect --format '{{.Id}}' localhost/gamecube-manager:1.2.0 2>/dev/null || true)"
+RUNNING_IMG_ID="$(user_cmd podman inspect --format '{{.Image}}' gamecube-web 2>/dev/null || true)"
+
+if [ -n "$BUILT_IMG_ID" ] && [ -n "$RUNNING_IMG_ID" ] && [ "$BUILT_IMG_ID" != "$RUNNING_IMG_ID" ]; then
+    echo -e "${RED}[ERROR]${NC} Running container image (${RUNNING_IMG_ID}) does not match built image (${BUILT_IMG_ID})!"
+    exit 1
+fi
+
+if [ "$HEALTHY" = true ] && [ "$GIT_COMMIT" != "unknown" ]; then
+    if echo "$HEALTH_JSON" | grep -q "\"commit\":\"${GIT_COMMIT}\""; then
+        echo -e "    ${GREEN}✔${NC} Verified running build commit: ${CYAN}${GIT_COMMIT}${NC}"
+    else
+        echo -e "${YELLOW}[WARN]${NC} Health response commit mismatch! Response: ${HEALTH_JSON}"
+    fi
+fi
+
+# Clean up old dangling images from previous builds
+user_cmd podman image prune -f >/dev/null 2>&1 || true
 
 LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")"
 

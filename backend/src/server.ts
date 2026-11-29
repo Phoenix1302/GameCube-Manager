@@ -71,7 +71,9 @@ async function startServer() {
   // Health check
   fastify.get('/api/health', async () => ({
     status: 'ok',
-    version: '1.1.1',
+    version: '1.2.0',
+    commit: process.env.GIT_COMMIT || 'dev',
+    buildTime: process.env.BUILD_DATE || 'dev',
     timestamp: new Date().toISOString(),
   }));
 
@@ -94,12 +96,18 @@ async function startServer() {
     await fastify.register(fastifyStatic, {
       root: frontendDist,
       prefix: '/',
+      setHeaders: (res, filePath) => {
+        if (path.basename(filePath) === 'index.html') {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        }
+      },
     });
 
     fastify.setNotFoundHandler((request, reply) => {
       if (request.raw.url && request.raw.url.startsWith('/api')) {
         reply.status(404).send({ error: 'Endpoint Not Found' });
       } else {
+        reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
         reply.sendFile('index.html');
       }
     });
