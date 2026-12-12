@@ -1,7 +1,8 @@
 import { FastifyInstance } from 'fastify';
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import crypto from 'crypto';
+import { execSync, execFileSync, spawn } from 'child_process';
 import axios from 'axios';
 import { pipeline } from 'stream/promises';
 import { settingsQueries } from '../db/index.js';
@@ -75,11 +76,11 @@ export function toInternalPath(p: string): string {
 }
 
 /**
- * Preserves host desktop user (e.g. 'gamecube') ownership when backend runs as root in system container
+ * Resolves host desktop user (e.g. 'gamecube') UID/GID when backend runs as root in system container
  */
-function preserveSteamOwnership(targetPath: string, referenceDir?: string): void {
+function resolveSteamUidGid(referenceDir?: string): { uid: number; gid: number } | null {
   if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() !== 0)) {
-    return;
+    return null;
   }
   try {
     let uid = process.env.STEAM_UID ? parseInt(process.env.STEAM_UID, 10) : NaN;
@@ -89,18 +90,80 @@ function preserveSteamOwnership(targetPath: string, referenceDir?: string): void
       uid = st.uid;
       gid = st.gid;
     }
-    if ((isNaN(uid) || isNaN(gid))) {
+    if (isNaN(uid) || isNaN(gid)) {
       const userdata = getSteamUserdataDir();
-      if (userdata && fs.existsSync(userdata)) {
-        const st = fs.statSync(userdata);
+      const internalUserdata = userdata ? toInternalPath(userdata) : '';
+      if (internalUserdata && fs.existsSync(internalUserdata)) {
+        const st = fs.statSync(internalUserdata);
         uid = st.uid;
         gid = st.gid;
       }
     }
-    if (!isNaN(uid) && !isNaN(gid) && uid > 0 && fs.existsSync(targetPath)) {
-      fs.chownSync(targetPath, uid, gid);
+    if (isNaN(uid) || isNaN(gid)) {
+      for (const fallback of ['/host_root/home/gamecube', '/home/gamecube']) {
+        if (fs.existsSync(fallback)) {
+          const st = fs.statSync(fallback);
+          uid = st.uid;
+          gid = st.gid;
+          break;
+        }
+      }
+    }
+    if (!isNaN(uid) && !isNaN(gid) && uid > 0) {
+      return { uid, gid };
     }
   } catch {}
+  return null;
+}
+
+/**
+ * Preserves host desktop user (e.g. 'gamecube') ownership when backend runs as root in system container
+ */
+function preserveSteamOwnership(targetPath: string, referenceDir?: string): void {
+  const owner = resolveSteamUidGid(referenceDir);
+  if (!owner || !fs.existsSync(targetPath)) {
+    return;
+  }
+  try {
+    fs.chownSync(targetPath, owner.uid, owner.gid);
+  } catch {}
+}
+
+/**
+ * Recursively preserves host desktop user ownership on an extracted directory tree
+ */
+function preserveTreeOwnership(targetPath: string, referenceDir?: string): void {
+  const owner = resolveSteamUidGid(referenceDir);
+  if (!owner || !fs.existsSync(targetPath)) {
+    return;
+  }
+  try {
+    execFileSync('chown', ['-R', `${owner.uid}:${owner.gid}`, targetPath], {
+      stdio: 'ignore',
+      timeout: 60000,
+    });
+    return;
+  } catch {
+    const stack: string[] = [targetPath];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      try {
+        const lst = fs.lstatSync(current);
+        if (lst.isSymbolicLink()) {
+          if (typeof fs.lchownSync === 'function') {
+            fs.lchownSync(current, owner.uid, owner.gid);
+          }
+        } else {
+          fs.chownSync(current, owner.uid, owner.gid);
+          if (lst.isDirectory()) {
+            for (const entry of fs.readdirSync(current)) {
+              stack.push(path.join(current, entry));
+            }
+          }
+        }
+      } catch {}
+    }
+  }
 }
 
 function ensureSteamDirSync(dirPath: string, referenceDir?: string): void {
@@ -1158,12 +1221,8 @@ function parseCompatibilityToolVdf(vdfPath: string): Array<{ id: string; display
   }
 }
 
-export function scanAvailableProtonVersions(): ProtonVersionInfo[] {
-  const results: ProtonVersionInfo[] = [];
-  const seenIds = new Set<string>();
+function collectSteamHomeUsers(): string[] {
   const hostRoot = settingsQueries.get('host_root', config.hostRoot);
-
-  // Collect home user directories across /host_root/home/* and /home/*
   const homeUsers: string[] = [];
   const seenHomeUsers = new Set<string>();
   const homeRoots = new Set<string>([
@@ -1182,31 +1241,92 @@ export function scanAvailableProtonVersions(): ProtonVersionInfo[] {
       }
     } catch {}
   }
+  return homeUsers;
+}
 
-  // 1. Scan custom compatibilitytools.d directories (GE-Proton, Proton-CachyOS, etc.)
-  const compatDirs: string[] = [];
-  const seenCompatDirs = new Set<string>();
-
+function getUserCompatToolsCandidates(): { steamRoot: string; candidates: string[]; homeUsers: string[] } {
+  const hostRoot = settingsQueries.get('host_root', config.hostRoot);
   const rawUserdata = getSteamUserdataDir();
-  const internalUserdata = toInternalPath(rawUserdata);
-  if (internalUserdata) {
-    addUniqueExistingDir(
-      path.join(path.dirname(internalUserdata), 'compatibilitytools.d'),
-      seenCompatDirs,
-      compatDirs
+  const internalUserdata = rawUserdata ? toInternalPath(rawUserdata) : '';
+  const steamRoot = internalUserdata ? path.dirname(internalUserdata) : '';
+  const homeUsers = collectSteamHomeUsers();
+
+  const candidates: string[] = [];
+  if (steamRoot) {
+    candidates.push(path.join(steamRoot, 'compatibilitytools.d'));
+  }
+
+  candidates.push(
+    path.join(hostRoot, 'home/gamecube/.local/share/Steam/compatibilitytools.d'),
+    path.join(hostRoot, 'home/gamecube/.steam/steam/compatibilitytools.d'),
+    path.join(hostRoot, 'home/gamecube/.steam/root/compatibilitytools.d'),
+    '/host_root/home/gamecube/.local/share/Steam/compatibilitytools.d',
+    '/host_root/home/gamecube/.steam/steam/compatibilitytools.d',
+    path.join(hostRoot, 'home/deck/.local/share/Steam/compatibilitytools.d'),
+    path.join(hostRoot, 'home/deck/.steam/steam/compatibilitytools.d')
+  );
+
+  if (!config.isWindows) {
+    candidates.push(
+      '/home/gamecube/.local/share/Steam/compatibilitytools.d',
+      '/home/gamecube/.steam/steam/compatibilitytools.d'
     );
   }
 
   for (const userHome of homeUsers) {
-    addUniqueExistingDir(path.join(userHome, '.local/share/Steam/compatibilitytools.d'), seenCompatDirs, compatDirs);
-    addUniqueExistingDir(path.join(userHome, '.steam/steam/compatibilitytools.d'), seenCompatDirs, compatDirs);
-    addUniqueExistingDir(path.join(userHome, '.steam/root/compatibilitytools.d'), seenCompatDirs, compatDirs);
-    addUniqueExistingDir(
-      path.join(userHome, '.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d'),
-      seenCompatDirs,
-      compatDirs
+    candidates.push(
+      path.join(userHome, '.local/share/Steam/compatibilitytools.d'),
+      path.join(userHome, '.steam/steam/compatibilitytools.d'),
+      path.join(userHome, '.steam/root/compatibilitytools.d'),
+      path.join(userHome, '.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d')
     );
   }
+
+  return { steamRoot, candidates, homeUsers };
+}
+
+function getExistingUserCompatToolsDirs(): string[] {
+  const { candidates } = getUserCompatToolsCandidates();
+  const compatDirs: string[] = [];
+  const seenCompatDirs = new Set<string>();
+  for (const cand of candidates) {
+    addUniqueExistingDir(cand, seenCompatDirs, compatDirs);
+  }
+  return compatDirs;
+}
+
+export function getTargetCompatToolsDir(): string {
+  const { steamRoot, candidates } = getUserCompatToolsCandidates();
+  const existing = getExistingUserCompatToolsDirs();
+  if (existing.length > 0) {
+    return existing[0];
+  }
+
+  const hostRoot = settingsQueries.get('host_root', config.hostRoot);
+  const fallbackDir =
+    steamRoot && (fs.existsSync(steamRoot) || fs.existsSync(path.dirname(steamRoot)))
+      ? path.join(steamRoot, 'compatibilitytools.d')
+      : candidates.find((cand) => fs.existsSync(path.dirname(cand))) ||
+        path.join(hostRoot, 'home/gamecube/.local/share/Steam/compatibilitytools.d');
+
+  ensureSteamDirSync(fallbackDir, steamRoot || path.dirname(fallbackDir));
+  try {
+    return fs.realpathSync(fallbackDir);
+  } catch {
+    return fallbackDir;
+  }
+}
+
+export function scanAvailableProtonVersions(): ProtonVersionInfo[] {
+  const results: ProtonVersionInfo[] = [];
+  const seenIds = new Set<string>();
+  const { homeUsers } = getUserCompatToolsCandidates();
+
+  // 1. Scan custom compatibilitytools.d directories (GE-Proton, Proton-CachyOS, etc.)
+  const compatDirs: string[] = getExistingUserCompatToolsDirs();
+  const seenCompatDirs = new Set<string>(
+    compatDirs.map((d) => (process.platform === 'win32' ? d.toLowerCase() : d))
+  );
 
   addUniqueExistingDir('/host_root/usr/share/steam/compatibilitytools.d', seenCompatDirs, compatDirs);
   addUniqueExistingDir('/host_root/usr/local/share/steam/compatibilitytools.d', seenCompatDirs, compatDirs);
@@ -1219,6 +1339,7 @@ export function scanAvailableProtonVersions(): ProtonVersionInfo[] {
     try {
       const entries = fs.readdirSync(compatDir, { withFileTypes: true });
       for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
         const subDir = path.join(compatDir, entry.name);
         try {
           if (!entry.isDirectory() && !(entry.isSymbolicLink() && fs.statSync(subDir).isDirectory())) {
@@ -2731,6 +2852,543 @@ export function isSafeGameFolderToDelete(targetPath: string): { safe: boolean; r
   return { safe: true, resolvedPath: internal };
 }
 
+export type ProtonSourceKey = 'ge' | 'cachyos';
+
+export interface ProtonReleaseItem {
+  source: ProtonSourceKey;
+  tag: string;
+  name: string;
+  prerelease: boolean;
+  publishedAt: string;
+  htmlUrl: string;
+  assetName: string;
+  assetBaseName: string;
+  sizeBytes: number;
+  sizeFormatted: string;
+  downloadUrl: string;
+  sha512Url?: string;
+  installed: boolean;
+  installedId?: string;
+}
+
+type CachedProtonRelease = Omit<ProtonReleaseItem, 'installed' | 'installedId'>;
+
+export type ProtonInstallJobStatus =
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'completed'
+  | 'error';
+
+export interface ProtonInstallJob {
+  jobId: string;
+  tag: string;
+  source: ProtonSourceKey;
+  assetName: string;
+  downloadUrl: string;
+  sha512Url?: string;
+  setAsDefault: boolean;
+  status: ProtonInstallJobStatus;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  statusText: string;
+  installedId?: string;
+  installedPath?: string;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
+const PROTON_REPOS: Record<ProtonSourceKey, { owner: string; repo: string; apiUrl: string }> = {
+  ge: {
+    owner: 'GloriousEggroll',
+    repo: 'proton-ge-custom',
+    apiUrl: 'https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases?per_page=15',
+  },
+  cachyos: {
+    owner: 'CachyOS',
+    repo: 'proton-cachyos',
+    apiUrl: 'https://api.github.com/repos/CachyOS/proton-cachyos/releases?per_page=12',
+  },
+};
+
+const ALLOWED_PROTON_URL_PREFIXES = [
+  'https://github.com/GloriousEggroll/proton-ge-custom/releases/download/',
+  'https://github.com/CachyOS/proton-cachyos/releases/download/',
+];
+
+const PROTON_RELEASES_CACHE_TTL_MS = 10 * 60 * 1000;
+const protonReleasesCache = new Map<ProtonSourceKey, { fetchedAt: number; releases: CachedProtonRelease[] }>();
+const protonInstallJobs = new Map<string, ProtonInstallJob>();
+
+export function isAllowedProtonDownloadUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.hostname !== 'github.com') return false;
+    if (parsed.port !== '' || parsed.username !== '' || parsed.password !== '') return false;
+    if (/\.\./.test(parsed.pathname) || /%2f|%5c/i.test(parsed.pathname)) return false;
+    return ALLOWED_PROTON_URL_PREFIXES.some((prefix) => parsed.href.startsWith(prefix));
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeAssetName(name: string): boolean {
+  if (!name || typeof name !== 'string') return false;
+  if (name.includes('..') || name.startsWith('.')) return false;
+  return /^[A-Za-z0-9._-]+\.tar\.(gz|xz)$/.test(name);
+}
+
+function assertAllowedGitHubRedirect(options: Record<string, any>): void {
+  const host = String(options.hostname || options.host || '').toLowerCase();
+  const proto = String(options.protocol || 'https:').toLowerCase();
+  const allowed =
+    host === 'github.com' ||
+    host === 'githubusercontent.com' ||
+    host.endsWith('.githubusercontent.com');
+  if (proto !== 'https:' || !allowed) {
+    throw new Error(`Заблокирован небезопасный редирект при загрузке Proton: ${proto}//${host}`);
+  }
+}
+
+function selectReleaseArchiveAsset(
+  source: ProtonSourceKey,
+  assets: any[]
+): { archive: any; sha512?: any } | null {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+
+  const validArchives = assets.filter((a) => {
+    const name = String(a?.name || '');
+    const url = String(a?.browser_download_url || '');
+    if (!isSafeAssetName(name) || !isAllowedProtonDownloadUrl(url)) return false;
+    if (/(arm64|aarch64)/i.test(name)) return false;
+    if (source === 'ge') {
+      return /^GE-Proton.*\.tar\.gz$/i.test(name);
+    }
+    return /^proton-cachyos-.*\.tar\.xz$/i.test(name);
+  });
+
+  if (validArchives.length === 0) return null;
+
+  let archive = validArchives[0];
+  if (source === 'cachyos' && validArchives.length > 1) {
+    archive =
+      validArchives.find((a) => /x86_64_v3/i.test(a.name)) ||
+      validArchives.find((a) => /x86_64(?![_-]?v4)/i.test(a.name)) ||
+      validArchives.find((a) => /x86_64/i.test(a.name)) ||
+      validArchives[0];
+  }
+
+  const archiveName = String(archive.name);
+  const assetBaseName = archiveName.replace(/\.tar\.(gz|xz)$/i, '');
+  const shaCandidates = assets.filter((a) => {
+    const name = String(a?.name || '');
+    const url = String(a?.browser_download_url || '');
+    return isAllowedProtonDownloadUrl(url) && /\.(sha512sum|sha512)$/i.test(name);
+  });
+
+  const sha512 =
+    shaCandidates.find((a) => a.name === `${archiveName}.sha512sum`) ||
+    shaCandidates.find((a) => a.name === `${assetBaseName}.sha512sum`) ||
+    shaCandidates.find((a) => a.name === `${archiveName}.sha512`) ||
+    shaCandidates.find((a) => a.name === `${assetBaseName}.sha512`) ||
+    shaCandidates.find((a) => String(a.name).toLowerCase().includes(assetBaseName.toLowerCase())) ||
+    (shaCandidates.length === 1 ? shaCandidates[0] : undefined);
+
+  return { archive, sha512 };
+}
+
+async function fetchProtonReleasesForSource(
+  source: ProtonSourceKey,
+  forceRefresh: boolean
+): Promise<{ releases: CachedProtonRelease[]; warning?: string }> {
+  const cached = protonReleasesCache.get(source);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < PROTON_RELEASES_CACHE_TTL_MS) {
+    return { releases: cached.releases };
+  }
+
+  const repoCfg = PROTON_REPOS[source];
+  try {
+    const res = await axios.get(repoCfg.apiUrl, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'GameCube-Manager',
+      },
+      timeout: 8000,
+    });
+
+    const rawReleases = Array.isArray(res.data) ? res.data : [];
+    const parsed: CachedProtonRelease[] = [];
+
+    for (const rel of rawReleases) {
+      if (rel?.draft) continue;
+      const selected = selectReleaseArchiveAsset(source, rel?.assets || []);
+      if (!selected) continue;
+
+      const assetName = String(selected.archive.name);
+      const assetBaseName = assetName.replace(/\.tar\.(gz|xz)$/i, '');
+      const sizeBytes = Number(selected.archive.size) || 0;
+
+      parsed.push({
+        source,
+        tag: String(rel.tag_name || assetBaseName),
+        name: String(rel.name || rel.tag_name || assetBaseName),
+        prerelease: Boolean(rel.prerelease),
+        publishedAt: String(rel.published_at || ''),
+        htmlUrl: String(rel.html_url || ''),
+        assetName,
+        assetBaseName,
+        sizeBytes,
+        sizeFormatted: formatBytes(sizeBytes),
+        downloadUrl: String(selected.archive.browser_download_url),
+        sha512Url: selected.sha512?.browser_download_url
+          ? String(selected.sha512.browser_download_url)
+          : undefined,
+      });
+    }
+
+    protonReleasesCache.set(source, { fetchedAt: Date.now(), releases: parsed });
+    return { releases: parsed };
+  } catch (err: any) {
+    const status = err?.response?.status;
+    const reason =
+      status === 403 || status === 429
+        ? 'превышен лимит запросов GitHub API'
+        : err?.message || 'GitHub API недоступен';
+
+    if (cached) {
+      return {
+        releases: cached.releases,
+        warning: `Не удалось обновить список релизов ${repoCfg.repo} (${reason}) — показаны кэшированные данные.`,
+      };
+    }
+
+    return {
+      releases: [],
+      warning: `Не удалось получить релизы ${repoCfg.repo}: ${reason}.`,
+    };
+  }
+}
+
+function buildProtonMatchVariants(raw: string): string[] {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  if (!trimmed) return [];
+  const variants = new Set<string>([
+    trimmed,
+    trimmed.replace(/[-_]+/g, '-'),
+    trimmed.replace(/[-_]+/g, '_'),
+    trimmed.replace(/[-_\s]+/g, ''),
+  ]);
+  return Array.from(variants);
+}
+
+function findInstalledProtonMatch(
+  release: CachedProtonRelease,
+  customVersions: ProtonVersionInfo[]
+): ProtonVersionInfo | undefined {
+  const releaseKeys = new Set<string>([
+    ...buildProtonMatchVariants(release.tag),
+    ...buildProtonMatchVariants(release.assetBaseName),
+  ]);
+
+  for (const v of customVersions) {
+    const candidates = [v.id, v.name, v.path ? path.basename(v.path) : ''];
+    for (const cand of candidates) {
+      for (const variant of buildProtonMatchVariants(cand)) {
+        if (releaseKeys.has(variant)) {
+          return v;
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function enrichReleasesWithInstalled(
+  releases: CachedProtonRelease[],
+  customVersions: ProtonVersionInfo[]
+): ProtonReleaseItem[] {
+  return releases.map((rel) => {
+    const match = findInstalledProtonMatch(rel, customVersions);
+    return {
+      ...rel,
+      installed: Boolean(match),
+      installedId: match?.id,
+    };
+  });
+}
+
+function getActiveProtonInstallJob(): ProtonInstallJob | null {
+  for (const job of protonInstallJobs.values()) {
+    if (job.status === 'downloading' || job.status === 'verifying' || job.status === 'extracting') {
+      return job;
+    }
+  }
+  return null;
+}
+
+function pruneOldProtonJobs(): void {
+  if (protonInstallJobs.size <= 20) return;
+  const sorted = Array.from(protonInstallJobs.values()).sort((a, b) => a.createdAt - b.createdAt);
+  for (const job of sorted) {
+    if (protonInstallJobs.size <= 20) break;
+    if (job.status === 'completed' || job.status === 'error') {
+      protonInstallJobs.delete(job.jobId);
+    }
+  }
+}
+
+function parseExpectedSha512(content: string, assetName: string): string | null {
+  const lines = String(content || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) return null;
+
+  const targetLine =
+    lines.find((l) => l.toLowerCase().includes(assetName.toLowerCase())) ||
+    (lines.length === 1 ? lines[0] : null);
+
+  if (!targetLine) return null;
+  const match = targetLine.match(/\b([a-fA-F0-9]{128})\b/);
+  return match ? match[1].toLowerCase() : null;
+}
+
+async function computeFileSha512(filePath: string): Promise<string> {
+  const hash = crypto.createHash('sha512');
+  for await (const chunk of fs.createReadStream(filePath)) {
+    hash.update(chunk);
+  }
+  return hash.digest('hex').toLowerCase();
+}
+
+function peekTarTopLevelDir(archivePath: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buffer = '';
+    const child = spawn('tar', ['-tf', archivePath], { stdio: ['ignore', 'pipe', 'ignore'] });
+
+    const finish = (dir: string | null) => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill();
+      } catch {}
+      resolve(dir);
+    };
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf-8');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const cleaned = line.trim().replace(/^\.\//, '');
+        if (!cleaned || cleaned.startsWith('/') || cleaned.includes('..')) continue;
+        const firstSeg = cleaned.split('/')[0];
+        if (firstSeg && firstSeg !== '.' && firstSeg !== '..') {
+          finish(firstSeg);
+          return;
+        }
+      }
+    });
+
+    child.on('error', () => finish(null));
+    child.on('close', () => finish(null));
+  });
+}
+
+function extractTarArchive(archivePath: string, targetDir: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('tar', ['-xf', archivePath, '-C', targetDir], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 2048) {
+        stderr += chunk.toString('utf-8');
+      }
+    });
+
+    child.on('error', (err) => {
+      reject(new Error(`Не удалось запустить tar: ${err.message}`));
+    });
+
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`Ошибка распаковки архива (tar код ${code}): ${stderr.trim() || 'неизвестная ошибка'}`));
+      }
+    });
+  });
+}
+
+async function runProtonInstallJob(job: ProtonInstallJob): Promise<void> {
+  let tmpArchivePath = '';
+  try {
+    const compatDir = getTargetCompatToolsDir();
+    tmpArchivePath = path.join(compatDir, `.tmp_${job.jobId}_${job.assetName}`);
+
+    // 1. Streaming download (0-80%)
+    job.status = 'downloading';
+    job.statusText = `Загрузка ${job.assetName}...`;
+    job.updatedAt = Date.now();
+
+    const response = await axios({
+      method: 'GET',
+      url: job.downloadUrl,
+      responseType: 'stream',
+      maxRedirects: 5,
+      timeout: 60000,
+      headers: { 'User-Agent': 'GameCube-Manager' },
+      beforeRedirect: assertAllowedGitHubRedirect,
+    });
+
+    const totalBytes = parseInt(String(response.headers['content-length'] || '0'), 10) || 0;
+    job.totalBytes = totalBytes;
+
+    let lastSampleTime = Date.now();
+    let lastSampleBytes = 0;
+
+    response.data.on('data', (chunk: Buffer) => {
+      job.downloadedBytes += chunk.length;
+      const now = Date.now();
+      const elapsedMs = now - lastSampleTime;
+      if (elapsedMs >= 350) {
+        const deltaBytes = job.downloadedBytes - lastSampleBytes;
+        job.speedBytesPerSec = Math.round((deltaBytes * 1000) / elapsedMs);
+        lastSampleTime = now;
+        lastSampleBytes = job.downloadedBytes;
+      }
+      if (totalBytes > 0) {
+        job.progress = Math.min(80, Math.floor((job.downloadedBytes / totalBytes) * 80));
+      } else {
+        job.progress = Math.min(75, Math.floor((job.downloadedBytes / (1024 * 1024)) * 0.15));
+      }
+      job.updatedAt = now;
+    });
+
+    await pipeline(response.data, fs.createWriteStream(tmpArchivePath));
+    job.progress = 80;
+    job.speedBytesPerSec = 0;
+    job.updatedAt = Date.now();
+
+    // 2. Optional SHA-512 verification (80-85%)
+    if (job.sha512Url) {
+      job.status = 'verifying';
+      job.statusText = 'Проверка контрольной суммы SHA-512...';
+      job.updatedAt = Date.now();
+
+      const shaRes = await axios.get(job.sha512Url, {
+        responseType: 'text',
+        maxRedirects: 5,
+        timeout: 15000,
+        headers: { 'User-Agent': 'GameCube-Manager' },
+        beforeRedirect: assertAllowedGitHubRedirect,
+      });
+
+      const expectedHash = parseExpectedSha512(String(shaRes.data || ''), job.assetName);
+      if (!expectedHash) {
+        throw new Error('Не удалось извлечь контрольную сумму SHA-512 из файла проверки');
+      }
+
+      const actualHash = await computeFileSha512(tmpArchivePath);
+      if (actualHash !== expectedHash) {
+        throw new Error(
+          `Контрольная сумма SHA-512 не совпадает (ожидалось ${expectedHash.slice(0, 12)}..., получено ${actualHash.slice(0, 12)}...)`
+        );
+      }
+
+      job.progress = 85;
+      job.updatedAt = Date.now();
+    } else {
+      job.progress = 85;
+    }
+
+    // 3. Extraction (85-95%)
+    job.status = 'extracting';
+    job.statusText = `Распаковка ${job.assetName}...`;
+    job.updatedAt = Date.now();
+
+    const beforeDirs = new Set(fs.readdirSync(compatDir));
+    const archiveTopDir = await peekTarTopLevelDir(tmpArchivePath);
+    await extractTarArchive(tmpArchivePath, compatDir);
+
+    job.progress = 95;
+    job.updatedAt = Date.now();
+
+    // 4. Identify extracted directory & fix ownership
+    const afterEntries = fs.readdirSync(compatDir, { withFileTypes: true });
+    const newDirEntry = afterEntries.find(
+      (e) =>
+        !beforeDirs.has(e.name) &&
+        !e.name.startsWith('.') &&
+        (e.isDirectory() || (e.isSymbolicLink() && fs.statSync(path.join(compatDir, e.name)).isDirectory()))
+    );
+
+    const assetBaseName = job.assetName.replace(/\.tar\.(gz|xz)$/i, '');
+    const candidateNames = [newDirEntry?.name, archiveTopDir, assetBaseName].filter(
+      (n): n is string => Boolean(n && !n.startsWith('.') && !n.includes('..') && !n.includes('/'))
+    );
+
+    let extractedDir = '';
+    for (const dirName of candidateNames) {
+      const candPath = path.join(compatDir, dirName);
+      try {
+        if (fs.existsSync(candPath) && fs.statSync(candPath).isDirectory()) {
+          extractedDir = candPath;
+          break;
+        }
+      } catch {}
+    }
+
+    if (!extractedDir) {
+      throw new Error('Не удалось определить распакованный каталог Proton');
+    }
+
+    job.statusText = 'Настройка прав доступа (gamecube)...';
+    job.updatedAt = Date.now();
+    preserveTreeOwnership(extractedDir, compatDir);
+
+    // 5. Resolve real installedId and optionally set as default
+    const vdfTools = parseCompatibilityToolVdf(path.join(extractedDir, 'compatibilitytool.vdf'));
+    const installedId = vdfTools.length > 0 ? vdfTools[0].id : path.basename(extractedDir);
+
+    if (job.setAsDefault) {
+      settingsQueries.set('default_proton_version', normalizeCompatTool(installedId));
+    }
+
+    // 6. Complete
+    job.installedId = installedId;
+    job.installedPath = toCleanPath(extractedDir);
+    job.status = 'completed';
+    job.progress = 100;
+    job.statusText = `Установлено: ${installedId}`;
+    job.completedAt = Date.now();
+    job.updatedAt = Date.now();
+  } catch (err: any) {
+    job.status = 'error';
+    job.error = err?.message || 'Ошибка при установке Proton';
+    job.statusText = job.error || 'Ошибка при установке Proton';
+    job.speedBytesPerSec = 0;
+    job.completedAt = Date.now();
+    job.updatedAt = Date.now();
+  } finally {
+    if (tmpArchivePath) {
+      await fs.promises.rm(tmpArchivePath, { force: true }).catch(() => {});
+    }
+  }
+}
+
 export async function steamRoutes(fastify: FastifyInstance) {
   fastify.addHook('preHandler', async (request, reply) => {
     // Allow unauthenticated image loading for <img> tags displaying local Steam grid covers
@@ -3235,6 +3893,226 @@ export async function steamRoutes(fastify: FastifyInstance) {
     return {
       defaultVersion,
       message: `Версия Proton по умолчанию установлена: ${defaultVersion}`,
+    };
+  });
+
+  // List available third-party Proton releases from GitHub (GE-Proton & Proton-CachyOS)
+  fastify.get('/proton-releases', async (request) => {
+    const { source = 'all', refresh = 'false' } = request.query as {
+      source?: string;
+      refresh?: string;
+    };
+    const forceRefresh = refresh === 'true';
+    const requestedSources: ProtonSourceKey[] =
+      source === 'ge' ? ['ge'] : source === 'cachyos' ? ['cachyos'] : ['ge', 'cachyos'];
+
+    const fetchedResults = await Promise.all(
+      requestedSources.map(async (src) => ({
+        source: src,
+        ...(await fetchProtonReleasesForSource(src, forceRefresh)),
+      }))
+    );
+
+    const installedVersions = scanAvailableProtonVersions();
+    const customVersions = installedVersions.filter((v) => v.source === 'custom');
+
+    const warnings: string[] = [];
+    const enrichedBySource: Record<ProtonSourceKey, ProtonReleaseItem[]> = {
+      ge: enrichReleasesWithInstalled(protonReleasesCache.get('ge')?.releases || [], customVersions),
+      cachyos: enrichReleasesWithInstalled(protonReleasesCache.get('cachyos')?.releases || [], customVersions),
+    };
+
+    const releases: ProtonReleaseItem[] = [];
+    for (const item of fetchedResults) {
+      if (item.warning) warnings.push(item.warning);
+      const enriched = enrichReleasesWithInstalled(item.releases, customVersions);
+      enrichedBySource[item.source] = enriched;
+      releases.push(...enriched);
+    }
+
+    const geInstalledCount = customVersions.filter(
+      (v) =>
+        /(^|[-_])ge[-_]?proton/i.test(v.id) ||
+        /(^|[-_])ge[-_]?proton/i.test(v.name) ||
+        enrichedBySource.ge.some((r) => r.installedId === v.id)
+    ).length;
+
+    const cachyosInstalledCount = customVersions.filter(
+      (v) =>
+        /cachyos/i.test(v.id) ||
+        /cachyos/i.test(v.name) ||
+        enrichedBySource.cachyos.some((r) => r.installedId === v.id)
+    ).length;
+
+    const geLatest = enrichedBySource.ge.find((r) => !r.prerelease) || null;
+    const cachyosLatest = enrichedBySource.cachyos.find((r) => !r.prerelease) || null;
+
+    return {
+      releases,
+      summary: {
+        ge: {
+          latestTag: geLatest?.tag || null,
+          installedCount: geInstalledCount,
+          hasUpdate: Boolean(geLatest && !geLatest.installed),
+        },
+        cachyos: {
+          latestTag: cachyosLatest?.tag || null,
+          installedCount: cachyosInstalledCount,
+          hasUpdate: Boolean(cachyosLatest && !cachyosLatest.installed),
+        },
+      },
+      ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}),
+    };
+  });
+
+  // Start background download & installation of a third-party Proton release
+  fastify.post('/proton-install', async (request, reply) => {
+    const body = (request.body || {}) as {
+      tag?: string;
+      source?: 'ge' | 'cachyos';
+      downloadUrl?: string;
+      assetName?: string;
+      sha512Url?: string;
+      setAsDefault?: boolean;
+    };
+
+    const downloadUrl = typeof body.downloadUrl === 'string' ? body.downloadUrl.trim() : '';
+    const assetName = typeof body.assetName === 'string' ? body.assetName.trim() : '';
+    const sha512Url = typeof body.sha512Url === 'string' ? body.sha512Url.trim() : '';
+
+    if (!isAllowedProtonDownloadUrl(downloadUrl) || !isSafeAssetName(assetName)) {
+      return reply.status(400).send({
+        error: 'Недопустимый URL загрузки или имя файла архива Proton (разрешены только официальные релизы GE-Proton и Proton-CachyOS на GitHub).',
+      });
+    }
+
+    if (sha512Url && !isAllowedProtonDownloadUrl(sha512Url)) {
+      return reply.status(400).send({
+        error: 'Недопустимый URL файла контрольной суммы SHA-512.',
+      });
+    }
+
+    const activeJob = getActiveProtonInstallJob();
+    if (activeJob) {
+      return reply.status(409).send({
+        error: 'Уже выполняется загрузка или установка другой версии Proton',
+        activeJob,
+      });
+    }
+
+    const inferredSource: ProtonSourceKey =
+      body.source === 'cachyos' || downloadUrl.includes('/CachyOS/proton-cachyos/') ? 'cachyos' : 'ge';
+
+    const jobId = crypto.randomUUID();
+    const now = Date.now();
+    const job: ProtonInstallJob = {
+      jobId,
+      tag: (body.tag || assetName.replace(/\.tar\.(gz|xz)$/i, '')).trim(),
+      source: inferredSource,
+      assetName,
+      downloadUrl,
+      ...(sha512Url ? { sha512Url } : {}),
+      setAsDefault: Boolean(body.setAsDefault),
+      status: 'downloading',
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      speedBytesPerSec: 0,
+      statusText: 'Подготовка к загрузке...',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    protonInstallJobs.set(jobId, job);
+    pruneOldProtonJobs();
+
+    void runProtonInstallJob(job);
+
+    return {
+      jobId,
+      message: 'Загрузка запущена',
+      job,
+    };
+  });
+
+  // Get active and recent Proton installation jobs
+  fastify.get('/proton-install/status', async () => {
+    const allJobs = Array.from(protonInstallJobs.values()).sort((a, b) => b.createdAt - a.createdAt);
+    const activeJob =
+      allJobs.find((j) => j.status === 'downloading' || j.status === 'verifying' || j.status === 'extracting') || null;
+    const recentJobs = allJobs.slice(0, 5);
+
+    return {
+      activeJob,
+      recentJobs,
+    };
+  });
+
+  // Safely delete a third-party Proton installation from user compatibilitytools.d
+  fastify.delete('/proton-custom/:toolId', async (request, reply) => {
+    const { toolId } = request.params as { toolId: string };
+    if (!toolId || toolId.includes('..') || /[/\\\0]/.test(toolId)) {
+      return reply.status(400).send({ error: 'Некорректный идентификатор версии Proton' });
+    }
+
+    const versions = scanAvailableProtonVersions();
+    const found = versions.find((v) => v.id === toolId);
+    if (!found) {
+      return reply.status(404).send({ error: `Версия Proton «${toolId}» не найдена` });
+    }
+
+    if (found.source !== 'custom' || !found.path) {
+      return reply.status(400).send({
+        error: 'Удаление разрешено только для сторонних версий Proton из compatibilitytools.d',
+      });
+    }
+
+    const internalPath = toInternalPath(found.path);
+    if (!fs.existsSync(internalPath)) {
+      return reply.status(404).send({ error: `Каталог версии Proton не найден на диске: ${found.path}` });
+    }
+
+    let realTarget = '';
+    try {
+      realTarget = fs.realpathSync(internalPath);
+      if (!fs.statSync(realTarget).isDirectory()) {
+        return reply.status(400).send({ error: 'Указанный путь Proton не является каталогом' });
+      }
+    } catch (err: any) {
+      return reply.status(500).send({ error: `Ошибка проверки пути: ${err.message}` });
+    }
+
+    const allowedCompatDirs = getExistingUserCompatToolsDirs();
+    const parentReal = path.dirname(realTarget);
+    const baseName = path.basename(realTarget);
+    const isDirectChild =
+      Boolean(baseName && baseName !== '.' && baseName !== '..') &&
+      allowedCompatDirs.some((allowedDir) =>
+        process.platform === 'win32'
+          ? allowedDir.toLowerCase() === parentReal.toLowerCase()
+          : allowedDir === parentReal
+      );
+
+    if (!isDirectChild) {
+      return reply.status(403).send({
+        error: 'Удаление заблокировано: каталог не является непосредственным дочерним каталогом разрешенной директории compatibilitytools.d',
+      });
+    }
+
+    await fs.promises.rm(realTarget, { recursive: true, force: true });
+
+    const currentDefault = normalizeCompatTool(
+      settingsQueries.get('default_proton_version', 'proton_experimental')
+    );
+    let resetDefault = false;
+    if (currentDefault === found.id || currentDefault.toLowerCase() === found.id.toLowerCase()) {
+      settingsQueries.set('default_proton_version', 'proton_experimental');
+      resetDefault = true;
+    }
+
+    return {
+      message: `Версия ${found.name} удалена`,
+      resetDefault,
     };
   });
 

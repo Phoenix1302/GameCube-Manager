@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -30,10 +30,14 @@ import {
   ChevronDown,
   ChevronUp,
   Terminal,
+  Download,
+  AlertTriangle,
+  Package,
 } from 'lucide-react';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmContext';
+import { formatBytes } from '../components/MetricCharts';
 import { SteamShortcut, SteamGridAsset } from '../types';
 
 interface ProtonVersionInfo {
@@ -41,6 +45,46 @@ interface ProtonVersionInfo {
   name: string;
   source: 'custom' | 'official' | 'builtin';
   path?: string;
+}
+
+type ProtonSourceKey = 'ge' | 'cachyos';
+
+interface ProtonReleaseItem {
+  source: ProtonSourceKey;
+  tag: string;
+  name: string;
+  prerelease: boolean;
+  publishedAt: string;
+  htmlUrl: string;
+  assetName: string;
+  assetBaseName: string;
+  sizeBytes: number;
+  sizeFormatted: string;
+  downloadUrl: string;
+  sha512Url?: string;
+  installed: boolean;
+  installedId?: string;
+}
+
+interface ProtonReleasesSummary {
+  ge: { latestTag: string | null; installedCount: number; hasUpdate: boolean };
+  cachyos: { latestTag: string | null; installedCount: number; hasUpdate: boolean };
+}
+
+interface ProtonInstallJob {
+  jobId: string;
+  tag: string;
+  source: ProtonSourceKey;
+  assetName: string;
+  setAsDefault: boolean;
+  status: 'downloading' | 'verifying' | 'extracting' | 'completed' | 'error';
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  statusText: string;
+  installedId?: string;
+  error?: string;
 }
 
 const LAUNCH_OPTION_PRESETS: Array<{ label: string; token: string; value: string; isEnv?: boolean }> = [
@@ -186,13 +230,20 @@ export const SteamLibrary: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    loadInstalledGames();
-    loadShortcuts();
-    loadProtonVersions();
-  }, []);
+  // Proton Manager Modal & Releases state
+  const [protonManagerOpen, setProtonManagerOpen] = useState(false);
+  const [protonManagerTab, setProtonManagerTab] = useState<'ge' | 'cachyos' | 'installed'>('ge');
+  const [protonReleases, setProtonReleases] = useState<ProtonReleaseItem[]>([]);
+  const [protonSummary, setProtonSummary] = useState<ProtonReleasesSummary | null>(null);
+  const [protonReleasesWarning, setProtonReleasesWarning] = useState<string | null>(null);
+  const [loadingProtonReleases, setLoadingProtonReleases] = useState(false);
+  const [setInstalledAsDefault, setSetInstalledAsDefault] = useState(true);
+  const [protonJob, setProtonJob] = useState<ProtonInstallJob | null>(null);
+  const [startingProtonInstall, setStartingProtonInstall] = useState(false);
+  const [deletingProtonId, setDeletingProtonId] = useState<string | null>(null);
+  const handledCompletedJobIdsRef = useRef<Set<string>>(new Set());
 
-  const loadProtonVersions = async (notify = false) => {
+  const loadProtonVersions = useCallback(async (notify = false) => {
     try {
       setLoadingProtons(true);
       const res = await api.get('/steam/proton-versions');
@@ -209,6 +260,174 @@ export const SteamLibrary: React.FC = () => {
       console.error('Failed to load Proton versions', err);
     } finally {
       setLoadingProtons(false);
+    }
+  }, []);
+
+  const fetchProtonReleases = useCallback(async (refresh = false, silent = true) => {
+    try {
+      setLoadingProtonReleases(true);
+      const res = await api.get('/steam/proton-releases', {
+        params: { source: 'all', refresh: refresh ? 'true' : 'false' },
+      });
+      setProtonReleases(res.data.releases || []);
+      setProtonSummary(res.data.summary || null);
+      setProtonReleasesWarning(res.data.warning || null);
+    } catch (err: any) {
+      console.error('Failed to fetch Proton releases', err);
+      if (!silent) {
+        setProtonReleasesWarning(
+          err.response?.data?.error || err.message || 'Не удалось получить список релизов Proton'
+        );
+      }
+    } finally {
+      setLoadingProtonReleases(false);
+    }
+  }, []);
+
+  const handleProtonJobFinished = useCallback(
+    async (job: ProtonInstallJob) => {
+      if (job.status !== 'completed') return;
+      if (handledCompletedJobIdsRef.current.has(job.jobId)) return;
+      handledCompletedJobIdsRef.current.add(job.jobId);
+
+      await Promise.all([loadProtonVersions(false), fetchProtonReleases(false, true)]);
+      const versionLabel = job.installedId || job.tag;
+      setSuccessMsg(
+        `Установлена версия ${versionLabel}${job.setAsDefault ? ' (выбрана по умолчанию)' : ''}. Перезапустите Steam, чтобы она применилась!`
+      );
+      setTimeout(() => setSuccessMsg(null), 6000);
+    },
+    [loadProtonVersions, fetchProtonReleases]
+  );
+
+  const fetchProtonInstallStatus = useCallback(
+    async (trackedJobId?: string) => {
+      try {
+        const res = await api.get('/steam/proton-install/status');
+        const activeJob: ProtonInstallJob | null = res.data.activeJob || null;
+        const recentJobs: ProtonInstallJob[] = res.data.recentJobs || [];
+
+        if (activeJob) {
+          setProtonJob(activeJob);
+          return activeJob;
+        }
+
+        if (trackedJobId) {
+          const finished = recentJobs.find((j) => j.jobId === trackedJobId);
+          if (finished) {
+            setProtonJob(finished);
+            if (finished.status === 'completed') {
+              void handleProtonJobFinished(finished);
+            }
+            return finished;
+          }
+        }
+        return null;
+      } catch (err) {
+        console.error('Failed to fetch Proton install status', err);
+        return null;
+      }
+    },
+    [handleProtonJobFinished]
+  );
+
+  const isProtonJobActive = Boolean(
+    protonJob &&
+      (protonJob.status === 'downloading' ||
+        protonJob.status === 'verifying' ||
+        protonJob.status === 'extracting')
+  );
+
+  useEffect(() => {
+    loadInstalledGames();
+    loadShortcuts();
+    void loadProtonVersions(false);
+    void fetchProtonReleases(false, true);
+    void fetchProtonInstallStatus();
+  }, [loadProtonVersions, fetchProtonReleases, fetchProtonInstallStatus]);
+
+  useEffect(() => {
+    if (!isProtonJobActive || !protonJob?.jobId) return;
+    const jobId = protonJob.jobId;
+    const timer = window.setInterval(() => {
+      void fetchProtonInstallStatus(jobId);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isProtonJobActive, protonJob?.jobId, fetchProtonInstallStatus]);
+
+  const openProtonManager = () => {
+    if (!protonSummary?.ge.hasUpdate && protonSummary?.cachyos.hasUpdate) {
+      setProtonManagerTab('cachyos');
+    }
+    setProtonManagerOpen(true);
+    if (protonReleases.length === 0 && !loadingProtonReleases) {
+      void fetchProtonReleases(false, false);
+    }
+    void fetchProtonInstallStatus(protonJob?.jobId);
+  };
+
+  const startProtonInstall = async (release: ProtonReleaseItem, setAsDefaultOverride?: boolean) => {
+    if (isProtonJobActive || startingProtonInstall) return;
+    const useAsDefault = setAsDefaultOverride !== undefined ? setAsDefaultOverride : setInstalledAsDefault;
+    try {
+      setStartingProtonInstall(true);
+      const res = await api.post('/steam/proton-install', {
+        tag: release.tag,
+        source: release.source,
+        downloadUrl: release.downloadUrl,
+        assetName: release.assetName,
+        sha512Url: release.sha512Url,
+        setAsDefault: useAsDefault,
+      });
+      if (res.data?.job) {
+        setProtonJob(res.data.job);
+      }
+    } catch (err: any) {
+      if (err.response?.status === 409 && err.response?.data?.activeJob) {
+        setProtonJob(err.response.data.activeJob);
+      }
+      await alert({
+        title: 'Ошибка запуска установки Proton',
+        message: err.response?.data?.error || err.message,
+        variant: 'danger',
+      });
+    } finally {
+      setStartingProtonInstall(false);
+    }
+  };
+
+  const handleDeleteCustomProton = async (toolId: string, displayName?: string) => {
+    const label = displayName || toolId;
+    const res = await confirm({
+      title: 'Удаление версии Proton',
+      message: `Удалить стороннюю сборку «${label}» из compatibilitytools.d?`,
+      description:
+        toolId === defaultProton
+          ? 'Эта версия сейчас выбрана по умолчанию. После удаления значение по умолчанию будет сброшено на Proton Experimental.'
+          : 'Файлы сборки будут удалены с диска. При необходимости ярлыки можно переключить на другую версию Proton.',
+      confirmText: 'Удалить',
+      cancelText: 'Отмена',
+      variant: 'danger',
+    });
+    if (!res.confirmed) return;
+
+    try {
+      setDeletingProtonId(toolId);
+      const resp = await api.delete(`/steam/proton-custom/${encodeURIComponent(toolId)}`);
+      await Promise.all([loadProtonVersions(false), fetchProtonReleases(false, true)]);
+      const msg = resp.data?.resetDefault
+        ? `${resp.data?.message || `Версия ${label} удалена`}. Proton по умолчанию сброшен на Proton Experimental.`
+        : resp.data?.message || `Версия ${label} удалена`;
+      setSuccessMsg(msg);
+      setTimeout(() => setSuccessMsg(null), 5000);
+    } catch (err: any) {
+      await alert({
+        title: 'Ошибка удаления Proton',
+        message: err.response?.data?.error || err.message,
+        variant: 'danger',
+      });
+    } finally {
+      setDeletingProtonId(null);
     }
   };
 
@@ -997,8 +1216,8 @@ export const SteamLibrary: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 w-full sm:w-auto min-w-0">
-            <div className="relative flex-1 sm:w-64 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto min-w-0">
+            <div className="relative flex-1 min-w-[190px] sm:w-60 sm:flex-initial">
               <select
                 value={defaultProton}
                 onChange={(e) => handleDefaultProtonChange(e.target.value)}
@@ -1014,11 +1233,35 @@ export const SteamLibrary: React.FC = () => {
               type="button"
               onClick={() => loadProtonVersions(true)}
               disabled={loadingProtons}
-              className="px-3 py-2 rounded-xl bg-steam-nav hover:bg-slate-800 text-slate-200 hover:text-white border border-steam-border text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap flex-shrink-0"
+              className="px-3 py-2 rounded-xl bg-steam-nav hover:bg-slate-800 text-slate-200 hover:text-white border border-steam-border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap flex-shrink-0"
               title="Пересканировать установленные версии Proton и GE-Proton в системе"
             >
               <RefreshCw className={`w-3.5 h-3.5 text-steam-cyan ${loadingProtons ? 'animate-spin' : ''}`} />
-              <span className="hidden xs:inline sm:inline">Сканировать Proton</span>
+              <span className="hidden xs:inline sm:inline">Сканировать</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={openProtonManager}
+              className="px-3 py-2 rounded-xl bg-steam-blue/20 text-steam-cyan border border-steam-cyan/30 hover:bg-steam-blue/30 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0"
+              title="Открыть менеджер версий GE-Proton и Proton-CachyOS"
+            >
+              {isProtonJobActive ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+              ) : (
+                <Download className="w-3.5 h-3.5 flex-shrink-0" />
+              )}
+              <span>Загрузить / Обновить Proton</span>
+              {isProtonJobActive && protonJob ? (
+                <span className="px-1.5 py-0.5 rounded-md bg-steam-cyan/20 border border-steam-cyan/40 text-steam-cyan font-mono text-[10px] font-bold">
+                  {Math.round(protonJob.progress)}%
+                </span>
+              ) : (protonSummary?.ge.hasUpdate || protonSummary?.cachyos.hasUpdate) ? (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>Обновление</span>
+                </span>
+              ) : null}
             </button>
           </div>
         </div>
@@ -2363,6 +2606,473 @@ export const SteamLibrary: React.FC = () => {
             </form>
           </div>
         </div>,
+        document.body
+      )}
+
+      {/* Proton Versions Manager Modal */}
+      {protonManagerOpen && typeof document !== 'undefined' && createPortal(
+        (() => {
+          const customProtonVersions = protonVersions.filter((v) => v.source === 'custom');
+          const activeSourceReleases =
+            protonManagerTab === 'ge' || protonManagerTab === 'cachyos'
+              ? protonReleases.filter((r) => r.source === protonManagerTab)
+              : [];
+          const latestStableForActiveTab =
+            protonManagerTab === 'ge' || protonManagerTab === 'cachyos'
+              ? activeSourceReleases.find((r) => !r.prerelease) || null
+              : null;
+          const showOneClickBanner = Boolean(
+            (protonManagerTab === 'ge' || protonManagerTab === 'cachyos') &&
+              protonSummary?.[protonManagerTab]?.hasUpdate &&
+              latestStableForActiveTab &&
+              !latestStableForActiveTab.installed
+          );
+
+          const jobStageLabel = protonJob
+            ? protonJob.status === 'downloading'
+              ? 'Скачивание'
+              : protonJob.status === 'verifying'
+              ? 'Проверка SHA-512'
+              : protonJob.status === 'extracting'
+              ? 'Распаковка'
+              : protonJob.status === 'completed'
+              ? 'Завершено'
+              : 'Ошибка'
+            : '';
+
+          return (
+            <div
+              onClick={() => setProtonManagerOpen(false)}
+              className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 bg-black/85 backdrop-blur-md animate-in fade-in duration-200"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-3xl max-h-[90vh] flex flex-col my-auto bg-steam-card border border-steam-border/90 rounded-2xl shadow-2xl relative text-left overflow-hidden"
+              >
+                {/* Header */}
+                <div className="p-4 sm:p-6 pb-3.5 border-b border-steam-border/60 flex items-center justify-between gap-3 flex-shrink-0">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-steam-blue to-steam-cyan flex items-center justify-center text-white shadow-md shadow-cyan-500/20 flex-shrink-0">
+                      <Package className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-base sm:text-lg font-bold text-white tracking-tight truncate">
+                        Менеджер версий Proton
+                      </h3>
+                      <p className="text-xs text-slate-400 mt-0.5 truncate">
+                        Установка и обновление GE-Proton и Proton-CachyOS в compatibilitytools.d
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setProtonManagerOpen(false)}
+                    className="text-slate-400 hover:text-white p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+                    aria-label="Закрыть менеджер версий Proton"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                {/* Body */}
+                <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-4">
+                  {/* Active / Recent Download Progress Block */}
+                  {protonJob && (
+                    <div
+                      className={`p-4 rounded-xl border space-y-2.5 ${
+                        protonJob.status === 'error'
+                          ? 'bg-red-500/10 border-red-500/35'
+                          : protonJob.status === 'completed'
+                          ? 'bg-emerald-500/10 border-emerald-500/35'
+                          : 'bg-steam-blue/10 border-steam-cyan/35'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              className={`text-[11px] font-bold px-2 py-0.5 rounded-md border ${
+                                protonJob.status === 'error'
+                                  ? 'bg-red-500/20 text-red-300 border-red-500/30'
+                                  : protonJob.status === 'completed'
+                                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-steam-cyan/20 text-steam-cyan border-steam-cyan/30'
+                              }`}
+                            >
+                              {jobStageLabel}
+                            </span>
+                            <span className="text-sm font-bold text-white truncate">
+                              {protonJob.tag}
+                            </span>
+                            <span className="text-xs font-mono font-bold text-slate-200 ml-auto sm:ml-0">
+                              {Math.round(protonJob.progress)}%
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-300 mt-1 break-words">
+                            {protonJob.status === 'error'
+                              ? protonJob.error || protonJob.statusText
+                              : protonJob.statusText}
+                          </p>
+                        </div>
+
+                        {!isProtonJobActive && (
+                          <button
+                            type="button"
+                            onClick={() => setProtonJob(null)}
+                            className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+                            title="Скрыть карточку статуса"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="w-full h-2 rounded-full bg-steam-nav overflow-hidden border border-steam-border/50">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            protonJob.status === 'error'
+                              ? 'bg-red-500'
+                              : protonJob.status === 'completed'
+                              ? 'bg-emerald-400'
+                              : 'bg-gradient-to-r from-steam-blue to-steam-cyan'
+                          }`}
+                          style={{ width: `${Math.min(100, Math.max(0, protonJob.progress))}%` }}
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 font-mono">
+                        <span className="truncate max-w-full">
+                          {protonJob.totalBytes > 0
+                            ? `${formatBytes(protonJob.downloadedBytes)} / ${formatBytes(protonJob.totalBytes)}`
+                            : protonJob.downloadedBytes > 0
+                            ? formatBytes(protonJob.downloadedBytes)
+                            : protonJob.assetName}
+                        </span>
+                        {protonJob.status === 'downloading' && protonJob.speedBytesPerSec > 0 && (
+                          <span className="text-steam-cyan font-semibold">
+                            {(protonJob.speedBytesPerSec / (1024 * 1024)).toFixed(2)} MB/s
+                          </span>
+                        )}
+                      </div>
+
+                      {protonJob.status === 'completed' && (
+                        <div className="text-xs text-emerald-300 flex items-center gap-1.5 pt-0.5">
+                          <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+                          <span>
+                            Установлена версия {protonJob.installedId || protonJob.tag}. Перезапустите Steam, чтобы она применилась!
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Warning if GitHub API returned partial warning */}
+                  {protonReleasesWarning && (
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+                      <span className="min-w-0 break-words">{protonReleasesWarning}</span>
+                    </div>
+                  )}
+
+                  {/* Tabs + Controls */}
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2 border-b border-steam-border/70 pb-3">
+                      <button
+                        type="button"
+                        onClick={() => setProtonManagerTab('ge')}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                          protonManagerTab === 'ge'
+                            ? 'bg-steam-blue text-white border-steam-blue shadow-sm'
+                            : 'bg-steam-nav text-slate-300 border-steam-border hover:text-white'
+                        }`}
+                      >
+                        <span>GE-Proton (GloriousEggroll)</span>
+                        {protonSummary?.ge.hasUpdate && (
+                          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" title="Доступно обновление" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setProtonManagerTab('cachyos')}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                          protonManagerTab === 'cachyos'
+                            ? 'bg-steam-blue text-white border-steam-blue shadow-sm'
+                            : 'bg-steam-nav text-slate-300 border-steam-border hover:text-white'
+                        }`}
+                      >
+                        <span>Proton-CachyOS</span>
+                        {protonSummary?.cachyos.hasUpdate && (
+                          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" title="Доступно обновление" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setProtonManagerTab('installed')}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                          protonManagerTab === 'installed'
+                            ? 'bg-steam-blue text-white border-steam-blue shadow-sm'
+                            : 'bg-steam-nav text-slate-300 border-steam-border hover:text-white'
+                        }`}
+                      >
+                        <span>Установленные ({customProtonVersions.length})</span>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={setInstalledAsDefault}
+                          onChange={(e) => setSetInstalledAsDefault(e.target.checked)}
+                          className="w-4 h-4 rounded border-steam-border bg-steam-nav text-steam-cyan focus:ring-steam-cyan cursor-pointer"
+                        />
+                        <span>Сразу сделать версией по умолчанию после установки</span>
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={() => void fetchProtonReleases(true, false)}
+                        disabled={loadingProtonReleases}
+                        className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-steam-nav hover:bg-slate-800 text-slate-200 hover:text-white border border-steam-border text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 text-steam-cyan ${loadingProtonReleases ? 'animate-spin' : ''}`} />
+                        <span>Проверить релизы</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 1-Click Update Banner */}
+                  {showOneClickBanner && latestStableForActiveTab && (
+                    <div className="p-3.5 sm:p-4 rounded-xl bg-gradient-to-r from-emerald-500/15 via-steam-cyan/10 to-steam-blue/15 border border-emerald-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                          <Sparkles className="w-4 h-4 flex-shrink-0" />
+                          <span>Рекомендуемое обновление</span>
+                        </div>
+                        <p className="text-sm text-white mt-0.5 break-words">
+                          Доступна новая версия <strong className="font-bold text-emerald-300">{latestStableForActiveTab.tag}</strong>
+                          <span className="text-xs text-slate-400 ml-2">({latestStableForActiveTab.sizeFormatted})</span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void startProtonInstall(latestStableForActiveTab, true)}
+                        disabled={isProtonJobActive || startingProtonInstall}
+                        className="w-full sm:w-auto px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-steam-cyan hover:from-emerald-400 hover:to-cyan-400 text-slate-950 text-xs font-bold shadow-md shadow-emerald-500/20 flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap flex-shrink-0"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>Установить и выбрать по умолчанию</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Releases List OR Installed Custom List */}
+                  {protonManagerTab === 'installed' ? (
+                    customProtonVersions.length === 0 ? (
+                      <div className="py-12 text-center rounded-xl bg-steam-nav/60 border border-steam-border/60 p-6">
+                        <Package className="w-10 h-10 text-slate-600 mx-auto mb-2.5" />
+                        <p className="text-sm font-semibold text-slate-300">
+                          Сторонние сборки Proton не найдены
+                        </p>
+                        <p className="text-xs text-slate-500 mt-1">
+                          Установите GE-Proton или Proton-CachyOS на соседних вкладках, чтобы они появились в compatibilitytools.d.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {customProtonVersions.map((v) => {
+                          const isDefault = v.id === defaultProton;
+                          const isDeleting = deletingProtonId === v.id;
+                          return (
+                            <div
+                              key={v.id}
+                              className="p-3.5 rounded-xl bg-steam-nav/80 border border-steam-border/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-sm font-bold text-white break-all">{v.name}</span>
+                                  {isDefault && (
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-steam-cyan/20 text-steam-cyan border border-steam-cyan/35">
+                                      По умолчанию
+                                    </span>
+                                  )}
+                                </div>
+                                {v.path && (
+                                  <p className="text-[11px] text-slate-400 font-mono mt-1 break-all">
+                                    {v.path}
+                                  </p>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap flex-shrink-0">
+                                {!isDefault && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDefaultProtonChange(v.id)}
+                                    disabled={savingDefaultProton}
+                                    className="px-3 py-1.5 rounded-lg bg-steam-card hover:bg-slate-800 text-slate-200 hover:text-white border border-steam-border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                  >
+                                    По умолчанию
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteCustomProton(v.id, v.name)}
+                                  disabled={isDeleting}
+                                  className="px-2.5 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                  title="Удалить эту сборку из compatibilitytools.d"
+                                >
+                                  {isDeleting ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Удалить</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  ) : loadingProtonReleases && activeSourceReleases.length === 0 ? (
+                    <div className="py-12 text-center text-slate-400 text-xs">
+                      <Loader2 className="w-7 h-7 text-steam-cyan animate-spin mx-auto mb-2.5" />
+                      <p>Загрузка списка релизов с GitHub...</p>
+                    </div>
+                  ) : activeSourceReleases.length === 0 ? (
+                    <div className="py-12 text-center rounded-xl bg-steam-nav/60 border border-steam-border/60 p-6">
+                      <Package className="w-10 h-10 text-slate-600 mx-auto mb-2.5" />
+                      <p className="text-sm font-semibold text-slate-300">Релизы не найдены</p>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Попробуйте нажать «Проверить релизы», чтобы обновить кэш с GitHub.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {activeSourceReleases.map((release) => {
+                        const isDefault = Boolean(
+                          release.installed &&
+                            release.installedId &&
+                            (release.installedId === defaultProton ||
+                              release.installedId.toLowerCase() === defaultProton.toLowerCase())
+                        );
+                        const isDeleting = Boolean(release.installedId && deletingProtonId === release.installedId);
+                        const publishedDate = release.publishedAt
+                          ? new Date(release.publishedAt).toLocaleDateString('ru-RU', {
+                              day: '2-digit',
+                              month: 'short',
+                              year: 'numeric',
+                            })
+                          : '';
+
+                        return (
+                          <div
+                            key={`${release.source}-${release.tag}`}
+                            className={`p-3.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                              release.installed
+                                ? 'bg-emerald-500/5 border-emerald-500/25'
+                                : 'bg-steam-nav/80 border-steam-border/80'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-sm font-bold text-white break-all">
+                                  {release.name || release.tag}
+                                </span>
+                                {release.prerelease && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                                    Pre-release
+                                  </span>
+                                )}
+                                {release.installed && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                                    Установлена
+                                  </span>
+                                )}
+                                {isDefault && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-steam-cyan/20 text-steam-cyan border border-steam-cyan/35">
+                                    По умолчанию
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[11px] text-slate-400">
+                                {publishedDate && <span>{publishedDate}</span>}
+                                <span className="font-semibold text-slate-300">{release.sizeFormatted}</span>
+                                <span className="font-mono text-slate-400 truncate max-w-full">
+                                  {release.assetName}
+                                </span>
+                                {release.htmlUrl && (
+                                  <a
+                                    href={release.htmlUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-steam-cyan hover:underline"
+                                  >
+                                    <span>GitHub</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap flex-shrink-0">
+                              {!release.installed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void startProtonInstall(release)}
+                                  disabled={isProtonJobActive || startingProtonInstall}
+                                  className="w-full sm:w-auto px-3.5 py-1.5 rounded-lg bg-steam-blue hover:bg-blue-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Установить</span>
+                                </button>
+                              ) : (
+                                <>
+                                  {release.installedId && !isDefault && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDefaultProtonChange(release.installedId!)}
+                                      disabled={savingDefaultProton}
+                                      className="px-3 py-1.5 rounded-lg bg-steam-card hover:bg-slate-800 text-slate-200 hover:text-white border border-steam-border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                    >
+                                      По умолчанию
+                                    </button>
+                                  )}
+                                  {release.installedId && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleDeleteCustomProton(release.installedId!, release.tag)
+                                      }
+                                      disabled={isDeleting}
+                                      className="px-2.5 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                      title="Удалить эту сборку из compatibilitytools.d"
+                                    >
+                                      {isDeleting ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      )}
+                                      <span>Удалить</span>
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })(),
         document.body
       )}
   </div>

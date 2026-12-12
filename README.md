@@ -1,4 +1,4 @@
-# GameCube-Manager 🎮 (v1.2.3 Release)
+# GameCube-Manager 🎮 (v1.2.4 Release)
 
 Полнофункциональная веб-панель управления и игровой портал для кастомной Steam Machine на базе **Fedora Linux / Fedora Silverblue / Bazzite + KDE Plasma + SteamOS helper scripts**.
 

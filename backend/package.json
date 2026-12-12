@@ -1,6 +1,6 @@
 {
   "name": "gamecube-manager-backend",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Backend for GameCube-Manager web control panel",
   "type": "module",
   "main": "dist/server.js",

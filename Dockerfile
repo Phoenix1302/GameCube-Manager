@@ -10,7 +10,7 @@ RUN npm run build
 FROM docker.io/library/node:20-alpine AS runner
 WORKDIR /app
 
-RUN apk add --no-cache python3 make g++ bash curl
+RUN apk add --no-cache python3 make g++ bash curl tar xz
 
 COPY backend/package*.json ./backend/
 WORKDIR /app/backend

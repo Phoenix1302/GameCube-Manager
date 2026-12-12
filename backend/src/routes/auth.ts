@@ -10,7 +10,7 @@ export async function authRoutes(fastify: FastifyInstance) {
     const initialized = isSystemInitialized();
     return {
       initialized,
-      version: '1.2.3',
+      version: '1.2.4',
       appName: 'GameCube Manager',
     };
   });
