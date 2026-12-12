@@ -306,6 +306,7 @@ export const SteamLibrary: React.FC = () => {
       setSelectedGameId(null);
 
       loadShortcuts();
+      loadInstalledGames();
     } catch (err: any) {
       await alert({
         title: 'Ошибка добавления в Steam',
@@ -318,12 +319,18 @@ export const SteamLibrary: React.FC = () => {
   };
 
   const isGameInSteam = (game: any): boolean => {
+    if (game.isAddedToSteam) return true;
+    const gDisplay = (game.displayPath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const gName = (game.name || '').toLowerCase().trim();
+
     return shortcuts.some((s) => {
       const sName = (s.AppName || '').toLowerCase().trim();
-      const gName = (game.name || '').toLowerCase().trim();
-      const sExe = (s.Exe || '').toLowerCase();
-      const gDir = (game.installDir || '').toLowerCase();
-      return sName === gName || (gDir && sExe.includes(gDir));
+      const sExe = (s.Exe || '').replace(/^["']+|["']+$/g, '').replace(/^\/host_root/, '').replace(/\\/g, '/').toLowerCase();
+      const sStart = (s.StartDir || '').replace(/^["']+|["']+$/g, '').replace(/^\/host_root/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (gDisplay && (sExe.startsWith(gDisplay + '/') || sExe === gDisplay || sStart === gDisplay || sStart.startsWith(gDisplay + '/'))) {
+        return true;
+      }
+      return sName !== '' && sName === gName;
     });
   };
 
@@ -374,8 +381,8 @@ export const SteamLibrary: React.FC = () => {
     setModalAppName(initialName);
     setArtworkSearchQuery(initialName);
     setModalGamePath(initialPath);
-    setModalCompatTool('proton_experimental');
-    setModalLaunchOptions('');
+    setModalCompatTool(game?.shortcutCompatTool || 'proton_experimental');
+    setModalLaunchOptions(game?.shortcutLaunchOptions || '');
     setModalInstallArtwork(true);
     setModalArtworkTab('poster');
     setSelectedModalPoster(null);
@@ -392,7 +399,7 @@ export const SteamLibrary: React.FC = () => {
     setSmartModalOpen(true);
 
     if (game) {
-      scanExecutablesForPath(initialPath);
+      await scanExecutablesForPath(initialPath, game.shortcutExe, game.shortcutStartDir);
     } else {
       setDetectedExes([]);
       setModalSelectedExe('');
@@ -404,14 +411,16 @@ export const SteamLibrary: React.FC = () => {
     }
   };
 
-  const scanExecutablesForPath = async (dirPath: string) => {
+  const scanExecutablesForPath = async (dirPath: string, preferredExe?: string, preferredStartDir?: string) => {
     if (!dirPath || dirPath.trim().length === 0) return;
     try {
       setScanningExes(true);
       const res = await api.get('/steam/scan-executables', { params: { path: dirPath.trim() } });
       const exes = res.data.executables || [];
       setDetectedExes(exes);
-      if (res.data.recommendedDisplayExe) {
+      if (preferredExe) {
+        setModalSelectedExe(preferredExe);
+      } else if (res.data.recommendedDisplayExe) {
         setModalSelectedExe(res.data.recommendedDisplayExe);
       } else if (exes.length > 0) {
         setModalSelectedExe(exes[0].displayPath);
@@ -419,9 +428,13 @@ export const SteamLibrary: React.FC = () => {
         setModalSelectedExe('');
         setShowManualExeInput(true);
       }
-      setModalStartDir(res.data.startDir || dirPath);
+      setModalStartDir(preferredStartDir || res.data.startDir || dirPath);
     } catch (err: any) {
       console.warn('Scan executables error', err);
+      if (preferredExe) {
+        setModalSelectedExe(preferredExe);
+        setModalStartDir(preferredStartDir || dirPath);
+      }
       setShowManualExeInput(true);
     } finally {
       setScanningExes(false);
@@ -470,6 +483,7 @@ export const SteamLibrary: React.FC = () => {
       setSuccessMsg(`Ярлык «${modalAppName}» и обложки успешно добавлены! Steam перезапускается для обновления библиотеки.`);
       setSmartModalOpen(false);
       loadShortcuts();
+      loadInstalledGames();
       setTimeout(() => setSuccessMsg(null), 6000);
     } catch (err: any) {
       await alert({
@@ -1150,7 +1164,21 @@ export const SteamLibrary: React.FC = () => {
                   <tbody className="divide-y divide-steam-border/50">
                     {shortcuts.map((s, idx) => (
                       <tr key={idx} className="hover:bg-steam-cardHover/40 transition-colors">
-                        <td className="px-4 py-3.5 font-semibold text-slate-100">{s.AppName}</td>
+                        <td className="px-4 py-3.5 font-semibold text-slate-100">
+                          <div className="flex items-center gap-2.5">
+                            {s.appid && (
+                              <img
+                                src={`/api/steam/grid-image/${s.appid}`}
+                                alt={s.AppName}
+                                className="w-12 h-6 rounded object-cover border border-steam-border/70 flex-shrink-0 bg-slate-900"
+                                onError={(e) => {
+                                  (e.currentTarget as HTMLElement).style.display = 'none';
+                                }}
+                              />
+                            )}
+                            <span>{s.AppName}</span>
+                          </div>
+                        </td>
                         <td className="px-4 py-3.5 font-mono text-xs text-slate-400 max-w-xs truncate" title={s.Exe}>
                           {s.Exe}
                         </td>

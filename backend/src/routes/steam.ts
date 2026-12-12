@@ -238,7 +238,22 @@ const KNOWN_GAME_APPIDS: Record<string, number> = {
   'lies of p': 1627720,
   'armored core vi': 1888160,
   'resident evil 4': 2050650,
+  'resident evil 2': 883710,
+  'resident evil 3': 952060,
+  'resident evil 7': 418370,
+  'resident evil 7 biohazard': 418370,
   'resident evil village': 1196590,
+  'atomic heart': 668580,
+  'silent hill 2': 2124490,
+  's.t.a.l.k.e.r. 2': 1643320,
+  'stalker 2': 1643320,
+  'kingdom come deliverance ii': 1771300,
+  'kingdom come deliverance 2': 1771300,
+  'expedition 33': 1903340,
+  'clair obscur expedition 33': 1903340,
+  'doom the dark ages': 3017860,
+  'indianajones': 2677660,
+  'indiana jones and the great circle': 2677660,
   'fallout 4': 377160,
   'skyrim special edition': 489830,
   'the elder scrolls v: skyrim': 72850,
@@ -262,12 +277,43 @@ export function cleanGameTitle(folderName: string): string {
   if (!folderName) return '';
   let title = folderName
     .replace(/[._]/g, ' ')
-    .replace(/-?(InsaneRamZes|DODI|FitGirl|CODEX|RUNE|TENOKE|ElAmigos|SKIDROW|FLT|RELOADED|CPY|GOG|Razor1911)\b/gi, '')
-    .replace(/\b(Deluxe|Ultimate|Complete|Special|Enhanced|Standard|Definitive|Game of the Year|GOTY|Gold|Premium)\s*(Edition|Edit|Ed)?\b/gi, '')
+    .replace(/-?(InsaneRamZes|DODI|FitGirl|CODEX|RUNE|TENOKE|ElAmigos|SKIDROW|FLT|RELOADED|CPY|GOG|Razor1911|EMPRESS|XATAB|R\.?G\.?\s*Mechanics)\b/gi, '')
+    .replace(/\b(Steam[\s\-_]*Rip|Pre[\s\-_]*Installed|Full[\s\-_]*Unlock)\b/gi, '')
+    .replace(/\b(Deluxe|Ultimate|Complete|Special|Enhanced|Standard|Definitive|Game of the Year|GOTY|Gold|Premium|Collectors?)\s*(Edition|Edit|Ed)?\b/gi, '')
     .replace(/\b(Build\s*\d+|v\s*\d+(\.\d+)*|Repack|Multi\d+|Portable)\b/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
   return title || folderName;
+}
+
+// Cache Steam Store AppID lookups in memory so repeated /installed-games requests are instant
+const steamStoreAppIdCache = new Map<string, number | null>();
+
+async function resolveAppIdAsync(name: string): Promise<number | null> {
+  if (!name) return null;
+  const syncId = resolveAppIdByName(name);
+  if (syncId) return syncId;
+
+  const normalized = cleanGameTitle(name).toLowerCase().trim();
+  if (!normalized || normalized.length < 2) return null;
+
+  if (steamStoreAppIdCache.has(normalized)) {
+    return steamStoreAppIdCache.get(normalized) ?? null;
+  }
+
+  try {
+    const res = await axios.get(
+      `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(normalized)}&l=english&cc=US`,
+      { timeout: 2500 }
+    );
+    const items: any[] = res.data?.items || [];
+    const first = items.find((it) => it?.id && typeof it.id === 'number');
+    const resolved = first?.id || null;
+    steamStoreAppIdCache.set(normalized, resolved);
+    return resolved;
+  } catch {
+    return null;
+  }
 }
 
 function resolveAppIdByName(name: string): number | null {
@@ -432,6 +478,12 @@ export function getCustomGamesDirs(): string[] {
 
 export interface InstalledGameInfo {
   appId: number | null;
+  shortcutAppId?: number | null;
+  isAddedToSteam?: boolean;
+  shortcutExe?: string;
+  shortcutStartDir?: string;
+  shortcutLaunchOptions?: string;
+  shortcutCompatTool?: string;
   name: string;
   installDir: string;
   fullPath: string;
@@ -445,8 +497,176 @@ export interface InstalledGameInfo {
   lastUpdated?: string;
 }
 
+interface ParsedShortcutEntry extends SteamShortcut {
+  cleanExe: string;
+  cleanStartDir: string;
+  unsignedAppId: number | null;
+}
+
+function normalizeMatchPath(rawPath: string): string {
+  return toCleanPath(String(rawPath || '').replace(/^["']+|["']+$/g, '').trim())
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+function readAllParsedShortcuts(): ParsedShortcutEntry[] {
+  const results: ParsedShortcutEntry[] = [];
+  const seenKeys = new Set<string>();
+  const primary = findSteamUserConfigDir();
+  const allDirs = findAllSteamUserConfigDirs();
+  const orderedDirs = primary
+    ? [primary, ...allDirs.filter((d) => d.userId !== primary.userId)]
+    : allDirs;
+
+  for (const dir of orderedDirs) {
+    if (!fs.existsSync(dir.shortcutsFile)) continue;
+    try {
+      const buf = fs.readFileSync(dir.shortcutsFile);
+      const parsed = parseBinaryVdf(buf);
+      const rawShortcuts = parsed.shortcuts || {};
+      for (const s of Object.values(rawShortcuts) as SteamShortcut[]) {
+        if (!s || (!s.AppName && !s.Exe)) continue;
+        const cleanExe = toCleanPath(String(s.Exe || '').replace(/^["']+|["']+$/g, '').trim());
+        const cleanStartDir = toCleanPath(String(s.StartDir || '').replace(/^["']+|["']+$/g, '').trim());
+        const unsignedAppId = s.appid !== undefined && s.appid !== null ? (Number(s.appid) >>> 0) : null;
+        const dedupeKey = `${unsignedAppId ?? ''}_${cleanExe.toLowerCase()}`;
+        if (!seenKeys.has(dedupeKey)) {
+          seenKeys.add(dedupeKey);
+          results.push({
+            ...s,
+            cleanExe,
+            cleanStartDir,
+            unsignedAppId,
+          });
+        }
+      }
+    } catch {}
+  }
+
+  return results;
+}
+
+export type GridArtworkType = 'banner' | 'hero' | 'poster' | 'logo';
+
+function findLocalGridArtworkFile(
+  appId: number,
+  preferredType?: GridArtworkType
+): { filePath: string; type: GridArtworkType; mtimeMs: number } | null {
+  const numId = Number(appId) >>> 0;
+  if (!numId) return null;
+
+  const shortId = String(numId);
+  const longId = ((BigInt(numId) << 32n) | 0x02000000n).toString();
+  const typesOrder: GridArtworkType[] = preferredType
+    ? [preferredType, ...(['banner', 'hero', 'poster', 'logo'] as GridArtworkType[]).filter((t) => t !== preferredType)]
+    : ['banner', 'hero', 'poster', 'logo'];
+
+  const suffixMap: Record<GridArtworkType, string> = {
+    banner: '',
+    hero: '_hero',
+    poster: 'p',
+    logo: '_logo',
+  };
+  const exts = ['.jpg', '.png', '.jpeg', '.webp'];
+
+  const primary = findSteamUserConfigDir();
+  const allDirs = findAllSteamUserConfigDirs();
+  const orderedDirs = primary
+    ? [primary, ...allDirs.filter((d) => d.userId !== primary.userId)]
+    : allDirs;
+
+  for (const dir of orderedDirs) {
+    if (!fs.existsSync(dir.gridDir)) continue;
+    for (const type of typesOrder) {
+      const suffix = suffixMap[type];
+      for (const idPrefix of [shortId, longId]) {
+        for (const ext of exts) {
+          const candidate = path.join(dir.gridDir, `${idPrefix}${suffix}${ext}`);
+          try {
+            if (fs.existsSync(candidate)) {
+              const stat = fs.statSync(candidate);
+              if (stat.isFile() && stat.size > 0) {
+                return { filePath: candidate, type, mtimeMs: stat.mtimeMs };
+              }
+            }
+          } catch {}
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function getBestGridImageUrlForShortcut(appId: number | null): string {
+  if (!appId) return '';
+  const found = findLocalGridArtworkFile(appId);
+  if (!found) return '';
+  const numId = Number(appId) >>> 0;
+  return `/api/steam/grid-image/${numId}?type=${found.type}&v=${Math.floor(found.mtimeMs)}`;
+}
+
+function buildCustomGameEntry(params: {
+  folderName: string;
+  gameFullPath: string;
+  libDir: string;
+  sizeFormatted: string;
+  parsedShortcuts: ParsedShortcutEntry[];
+}): InstalledGameInfo {
+  const { folderName, gameFullPath, libDir, sizeFormatted, parsedShortcuts } = params;
+  const displayPath = toCleanPath(gameFullPath);
+  const normGamePath = normalizeMatchPath(displayPath);
+
+  const matchedShortcut = parsedShortcuts.find((s) => {
+    const normExe = normalizeMatchPath(s.cleanExe);
+    const normStart = normalizeMatchPath(s.cleanStartDir);
+    if (normStart && (normStart === normGamePath || normStart.startsWith(normGamePath + '/'))) {
+      return true;
+    }
+    if (normExe && (normExe === normGamePath || normExe.startsWith(normGamePath + '/'))) {
+      return true;
+    }
+    return false;
+  });
+
+  const cleanedFolderTitle = cleanGameTitle(folderName);
+  const displayName = matchedShortcut?.AppName?.trim() || cleanedFolderTitle;
+  const shortcutAppId = matchedShortcut?.unsignedAppId ?? null;
+  const resolvedAppId =
+    (matchedShortcut?.AppName ? resolveAppIdByName(matchedShortcut.AppName) : null) ||
+    resolveAppIdByName(folderName) ||
+    resolveAppIdByName(cleanedFolderTitle);
+
+  const localGridUrl = getBestGridImageUrlForShortcut(shortcutAppId);
+  const headerImage =
+    localGridUrl ||
+    (resolvedAppId ? `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${resolvedAppId}/header.jpg` : '');
+
+  return {
+    appId: resolvedAppId,
+    shortcutAppId,
+    isAddedToSteam: Boolean(matchedShortcut),
+    shortcutExe: matchedShortcut?.cleanExe || undefined,
+    shortcutStartDir: matchedShortcut?.cleanStartDir || undefined,
+    shortcutLaunchOptions: matchedShortcut?.LaunchOptions || undefined,
+    shortcutCompatTool: matchedShortcut?.compat_tool || undefined,
+    name: displayName,
+    installDir: folderName,
+    fullPath: gameFullPath,
+    displayPath,
+    sizeBytes: 0,
+    sizeFormatted,
+    headerImage,
+    isOfficialSteam: false,
+    libraryPath: libDir,
+    libraryDisplayPath: toCleanPath(libDir),
+  };
+}
+
 export function scanInstalledGames(): { libraries: Array<{ path: string; displayPath: string; gamesCount: number }>; games: InstalledGameInfo[] } {
   const libraryDirs = findSteamLibraryFolders();
+  const parsedShortcuts = readAllParsedShortcuts();
   const allGames: InstalledGameInfo[] = [];
   const librariesSummary: Array<{ path: string; displayPath: string; gamesCount: number }> = [];
   const seenGameKeys = new Set<string>();
@@ -521,28 +741,20 @@ export function scanInstalledGames(): { libraries: Array<{ path: string; display
             const squashedFolder = normalizedFolder.replace(/[\s\-_]/g, '');
 
             if (!matchedCommonDirs.has(normalizedFolder) && !matchedCommonDirs.has(squashedFolder)) {
-              const cleanedName = cleanGameTitle(folderName);
-              const resolvedAppId = resolveAppIdByName(folderName) || resolveAppIdByName(cleanedName);
-              const uniqueKey = resolvedAppId ? `steam_${resolvedAppId}` : `dir_${normalizedFolder}`;
+              const gameFullPath = path.join(commonDir, folderName);
+              const entryObj = buildCustomGameEntry({
+                folderName,
+                gameFullPath,
+                libDir,
+                sizeFormatted: 'Локальная папка',
+                parsedShortcuts,
+              });
+              const uniqueKey = `dir_${toCleanPath(gameFullPath).toLowerCase()}`;
 
               if (!seenGameKeys.has(uniqueKey)) {
                 seenGameKeys.add(uniqueKey);
-                const gameFullPath = path.join(commonDir, folderName);
                 libGameCount++;
-
-                allGames.push({
-                  appId: resolvedAppId,
-                  name: cleanedName,
-                  installDir: folderName,
-                  fullPath: gameFullPath,
-                  displayPath: toCleanPath(gameFullPath),
-                  sizeBytes: 0,
-                  sizeFormatted: 'Локальная папка',
-                  headerImage: resolvedAppId ? `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${resolvedAppId}/header.jpg` : '',
-                  isOfficialSteam: false,
-                  libraryPath: libDir,
-                  libraryDisplayPath: toCleanPath(libDir),
-                });
+                allGames.push(entryObj);
               }
             }
           }
@@ -571,29 +783,21 @@ export function scanInstalledGames(): { libraries: Array<{ path: string; display
             const folderName = entry.name;
             if (isTechnicalOrJunk(folderName, folderName)) continue;
 
-            const normalizedFolder = folderName.toLowerCase();
-            const cleanedName = cleanGameTitle(folderName);
-            const resolvedAppId = resolveAppIdByName(folderName) || resolveAppIdByName(cleanedName);
-            const uniqueKey = resolvedAppId ? `steam_${resolvedAppId}` : `custom_${normalizedFolder}`;
+            const gameFullPath = path.join(customDir, folderName);
+            const uniqueKey = `custom_${toCleanPath(gameFullPath).toLowerCase()}`;
 
             if (!seenGameKeys.has(uniqueKey)) {
               seenGameKeys.add(uniqueKey);
-              const gameFullPath = path.join(customDir, folderName);
               customGameCount++;
-
-              allGames.push({
-                appId: resolvedAppId,
-                name: cleanedName,
-                installDir: folderName,
-                fullPath: gameFullPath,
-                displayPath: toCleanPath(gameFullPath),
-                sizeBytes: 0,
-                sizeFormatted: 'Сторонняя игра',
-                headerImage: resolvedAppId ? `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${resolvedAppId}/header.jpg` : '',
-                isOfficialSteam: false,
-                libraryPath: customDir,
-                libraryDisplayPath: toCleanPath(customDir),
-              });
+              allGames.push(
+                buildCustomGameEntry({
+                  folderName,
+                  gameFullPath,
+                  libDir: customDir,
+                  sizeFormatted: 'Сторонняя игра',
+                  parsedShortcuts,
+                })
+              );
             }
           }
         }
@@ -1253,9 +1457,20 @@ async function autoCreateShortcut(params: {
         }
       }
 
+      const normTargetExe = normalizeMatchPath(cleanExe);
+      const normTargetStart = normalizeMatchPath(cleanStartDir);
       let existingKey: string | null = null;
       for (const [k, v] of Object.entries(parsed.shortcuts)) {
-        if ((v as any).appid === appId || (v as any).AppName === params.appName) {
+        const entry = v as any;
+        const entryAppId = entry.appid !== undefined ? Number(entry.appid) >>> 0 : null;
+        const entryExe = normalizeMatchPath(entry.Exe || '');
+        const entryStart = normalizeMatchPath(entry.StartDir || '');
+        if (
+          entryAppId === (appId >>> 0) ||
+          (entryExe && entryExe === normTargetExe) ||
+          (entryStart && normTargetStart && entryStart === normTargetStart && !normTargetStart.endsWith('/games')) ||
+          entry.AppName === params.appName
+        ) {
           existingKey = k;
           break;
         }
@@ -1982,12 +2197,71 @@ export function isSafeGameFolderToDelete(targetPath: string): { safe: boolean; r
 }
 
 export async function steamRoutes(fastify: FastifyInstance) {
-  fastify.addHook('preHandler', authenticate);
+  fastify.addHook('preHandler', async (request, reply) => {
+    // Allow unauthenticated image loading for <img> tags displaying local Steam grid covers
+    if (request.url.startsWith('/api/steam/grid-image/') || request.routeOptions?.url === '/grid-image/:appId') {
+      return;
+    }
+    return authenticate(request, reply);
+  });
+
+  // Serve local Steam grid artwork saved in userdata/<userId>/config/grid/
+  fastify.get('/grid-image/:appId', async (request, reply) => {
+    const { appId } = request.params as { appId: string };
+    const { type } = request.query as { type?: string };
+
+    if (!appId || !/^\d+$/.test(appId)) {
+      return reply.status(400).send({ error: 'Invalid appId' });
+    }
+
+    const allowedTypes: GridArtworkType[] = ['banner', 'hero', 'poster', 'logo'];
+    const preferredType = type && allowedTypes.includes(type as GridArtworkType) ? (type as GridArtworkType) : undefined;
+
+    const numId = Number(appId) >>> 0;
+    const found = findLocalGridArtworkFile(numId, preferredType);
+    if (!found) {
+      return reply.status(404).send({ error: 'Grid artwork not found' });
+    }
+
+    try {
+      const buf = fs.readFileSync(found.filePath);
+      let contentType = 'image/png';
+      if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+        contentType = 'image/jpeg';
+      } else if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+        contentType = 'image/webp';
+      } else if (found.filePath.endsWith('.jpg') || found.filePath.endsWith('.jpeg')) {
+        contentType = 'image/jpeg';
+      }
+      reply.header('Content-Type', contentType);
+      reply.header('Cache-Control', 'public, max-age=300');
+      return reply.send(buf);
+    } catch (err: any) {
+      return reply.status(500).send({ error: 'Failed to read grid image', details: err.message });
+    }
+  });
 
   // List real installed Steam games from discovered libraries (e.g. /mnt/game_data/SteamLibrary)
   fastify.get('/installed-games', async (request, reply) => {
     try {
       const data = scanInstalledGames();
+
+      // Enrich custom/non-official games that don't yet have a Steam AppID or headerImage via cached Steam Store lookup
+      const unresolved = data.games.filter((g) => !g.isOfficialSteam && (!g.appId || !g.headerImage));
+      if (unresolved.length > 0) {
+        await Promise.allSettled(
+          unresolved.map(async (g) => {
+            const resolved = await resolveAppIdAsync(g.name);
+            if (resolved) {
+              g.appId = resolved;
+              if (!g.headerImage) {
+                g.headerImage = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${resolved}/header.jpg`;
+              }
+            }
+          })
+        );
+      }
+
       return data;
     } catch (err: any) {
       return reply.status(500).send({
