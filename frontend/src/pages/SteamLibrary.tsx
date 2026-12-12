@@ -87,6 +87,28 @@ interface ProtonInstallJob {
   error?: string;
 }
 
+interface ArtworkCandidate {
+  id: string;
+  url: string;
+  thumb: string;
+  source: 'steam' | 'steamgriddb' | 'exe';
+  author?: string;
+  width?: number;
+  height?: number;
+}
+
+type ModalArtworkCategory = 'poster' | 'banner' | 'hero' | 'logo' | 'icon';
+
+const ICON_CHECKER_STYLE: React.CSSProperties = {
+  backgroundImage:
+    'linear-gradient(45deg, rgba(148,163,184,0.12) 25%, transparent 25%), ' +
+    'linear-gradient(-45deg, rgba(148,163,184,0.12) 25%, transparent 25%), ' +
+    'linear-gradient(45deg, transparent 75%, rgba(148,163,184,0.12) 75%), ' +
+    'linear-gradient(-45deg, transparent 75%, rgba(148,163,184,0.12) 75%)',
+  backgroundSize: '14px 14px',
+  backgroundPosition: '0 0, 0 7px, 7px -7px, -7px 0px',
+};
+
 const LAUNCH_OPTION_PRESETS: Array<{ label: string; token: string; value: string; isEnv?: boolean }> = [
   { label: 'gamemoderun %command%', token: 'gamemoderun', value: 'gamemoderun %command%' },
   { label: 'MANGOHUD=1 %command%', token: 'MANGOHUD=1', value: 'MANGOHUD=1 %command%', isEnv: true },
@@ -156,6 +178,16 @@ export const SteamLibrary: React.FC = () => {
   const [editStartDir, setEditStartDir] = useState('');
   const [editLaunchOptions, setEditLaunchOptions] = useState('');
   const [editCompatTool, setEditCompatTool] = useState('proton_experimental');
+  const [editIconMode, setEditIconMode] = useState<'keep' | 'set' | 'clear'>('keep');
+  const [editIconValue, setEditIconValue] = useState('');
+  const [editSavedIconFailed, setEditSavedIconFailed] = useState(false);
+  const [editPreviewIconFailed, setEditPreviewIconFailed] = useState(false);
+  const [editGridPickerOpen, setEditGridPickerOpen] = useState(false);
+  const [editGridGames, setEditGridGames] = useState<Array<{ id: number; name: string }>>([]);
+  const [editGridSelectedGameId, setEditGridSelectedGameId] = useState<number | null>(null);
+  const [editGridIcons, setEditGridIcons] = useState<SteamGridAsset[]>([]);
+  const [loadingEditGridIcons, setLoadingEditGridIcons] = useState(false);
+  const [iconCacheBust, setIconCacheBust] = useState(() => Date.now());
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Tab 2 manual add collapsible accordion
@@ -181,25 +213,29 @@ export const SteamLibrary: React.FC = () => {
   // Smart Add Modal: Artwork candidates state
   const [modalArtworks, setModalArtworks] = useState<{
     resolvedSteamAppId: number | null;
-    posters: Array<{ id: string; url: string; thumb: string; source: 'steam' | 'steamgriddb'; author?: string }>;
-    banners: Array<{ id: string; url: string; thumb: string; source: 'steam' | 'steamgriddb'; author?: string }>;
-    heroes: Array<{ id: string; url: string; thumb: string; source: 'steam' | 'steamgriddb'; author?: string }>;
-    logos: Array<{ id: string; url: string; thumb: string; source: 'steam' | 'steamgriddb'; author?: string }>;
+    posters: ArtworkCandidate[];
+    banners: ArtworkCandidate[];
+    heroes: ArtworkCandidate[];
+    logos: ArtworkCandidate[];
+    icons: ArtworkCandidate[];
   }>({
     resolvedSteamAppId: null,
     posters: [],
     banners: [],
     heroes: [],
     logos: [],
+    icons: [],
   });
   const [loadingModalArtworks, setLoadingModalArtworks] = useState(false);
   const [artworkSearchQuery, setArtworkSearchQuery] = useState('');
-  const [modalArtworkTab, setModalArtworkTab] = useState<'poster' | 'banner' | 'hero' | 'logo'>('poster');
+  const [modalArtworkTab, setModalArtworkTab] = useState<ModalArtworkCategory>('poster');
   const [selectedModalPoster, setSelectedModalPoster] = useState<string | null>(null);
   const [selectedModalBanner, setSelectedModalBanner] = useState<string | null>(null);
   const [selectedModalHero, setSelectedModalHero] = useState<string | null>(null);
   const [selectedModalLogo, setSelectedModalLogo] = useState<string | null>(null);
+  const [selectedModalIcon, setSelectedModalIcon] = useState<string | null>(null);
   const [failedArtUrls, setFailedArtUrls] = useState<Set<string>>(new Set());
+  const lastSyncedExeRef = useRef<string>('');
 
   // New shortcut wizard form
   const [appName, setAppName] = useState('');
@@ -217,11 +253,13 @@ export const SteamLibrary: React.FC = () => {
   const [availablePosters, setAvailablePosters] = useState<SteamGridAsset[]>([]);
   const [availableHeroes, setAvailableHeroes] = useState<SteamGridAsset[]>([]);
   const [availableLogos, setAvailableLogos] = useState<SteamGridAsset[]>([]);
+  const [availableIcons, setAvailableIcons] = useState<SteamGridAsset[]>([]);
   const [loadingAssets, setLoadingAssets] = useState(false);
 
   const [selectedPoster, setSelectedPoster] = useState<string | null>(null);
   const [selectedHero, setSelectedHero] = useState<string | null>(null);
   const [selectedLogo, setSelectedLogo] = useState<string | null>(null);
+  const [selectedIcon, setSelectedIcon] = useState<string | null>(null);
 
   // Proton recommendation
   const [protonRecommendation, setProtonRecommendation] = useState<any | null>(null);
@@ -464,6 +502,54 @@ export const SteamLibrary: React.FC = () => {
     setEditStartDir(stripQuotes(shortcut.StartDir));
     setEditLaunchOptions(shortcut.LaunchOptions || '');
     setEditCompatTool(shortcut.compat_tool || defaultProton);
+    setEditIconMode('keep');
+    setEditIconValue('');
+    setEditSavedIconFailed(false);
+    setEditPreviewIconFailed(false);
+    setEditGridPickerOpen(false);
+    setEditGridGames([]);
+    setEditGridSelectedGameId(null);
+    setEditGridIcons([]);
+  };
+
+  const loadEditGridIconsForGame = async (gameId: number) => {
+    setEditGridSelectedGameId(gameId);
+    setLoadingEditGridIcons(true);
+    try {
+      const res = await api.get(`/steam/grid/assets/${gameId}`);
+      setEditGridIcons(res.data.icons || []);
+    } catch (err: any) {
+      console.warn('Failed to load SteamGridDB icons for edit modal', err);
+      setEditGridIcons([]);
+    } finally {
+      setLoadingEditGridIcons(false);
+    }
+  };
+
+  const searchEditGridIcons = async () => {
+    const term = editAppName.trim();
+    if (!term) return;
+    setEditGridPickerOpen(true);
+    setLoadingEditGridIcons(true);
+    try {
+      const res = await api.get('/steam/grid/search', { params: { q: term } });
+      const games: Array<{ id: number; name: string }> = res.data.games || [];
+      setEditGridGames(games);
+      if (games.length > 0) {
+        await loadEditGridIconsForGame(games[0].id);
+      } else {
+        setEditGridSelectedGameId(null);
+        setEditGridIcons([]);
+        setLoadingEditGridIcons(false);
+      }
+    } catch (err: any) {
+      await alert({
+        title: 'Ошибка поиска SteamGridDB',
+        message: err.response?.data?.error || err.message,
+        variant: 'danger',
+      });
+      setLoadingEditGridIcons(false);
+    }
   };
 
   const handleSaveShortcutEdit = async (e: React.FormEvent) => {
@@ -480,15 +566,22 @@ export const SteamLibrary: React.FC = () => {
 
     try {
       setSavingEdit(true);
-      await api.put(`/steam/shortcuts/${editTarget.appid}`, {
+      const payload: Record<string, any> = {
         appName: editAppName.trim(),
         exe: editExe.trim(),
         startDir: editStartDir.trim(),
         launchOptions: editLaunchOptions.trim(),
         compatTool: editCompatTool,
-      });
+      };
+      if (editIconMode === 'clear') {
+        payload.icon = '';
+      } else if (editIconMode === 'set' && editIconValue.trim()) {
+        payload.icon = editIconValue.trim();
+      }
+      await api.put(`/steam/shortcuts/${editTarget.appid}`, payload);
       const updatedName = editAppName.trim();
       setEditTarget(null);
+      setIconCacheBust(Date.now());
       await Promise.all([loadShortcuts(), loadInstalledGames()]);
       setSuccessMsg(
         `Настройки ярлыка «${updatedName}» обновлены! Нажмите «Применить в SteamOS» или перезапустите Steam для применения изменений.`
@@ -669,13 +762,20 @@ export const SteamLibrary: React.FC = () => {
     setLoadingAssets(true);
     try {
       const res = await api.get(`/steam/grid/assets/${gameId}`);
-      setAvailablePosters(res.data.grids || []);
-      setAvailableHeroes(res.data.heroes || []);
-      setAvailableLogos(res.data.logos || []);
+      const grids: SteamGridAsset[] = res.data.grids || [];
+      const heroes: SteamGridAsset[] = res.data.heroes || [];
+      const logos: SteamGridAsset[] = res.data.logos || [];
+      const icons: SteamGridAsset[] = res.data.icons || [];
 
-      if (res.data.grids?.[0]) setSelectedPoster(res.data.grids[0].url);
-      if (res.data.heroes?.[0]) setSelectedHero(res.data.heroes[0].url);
-      if (res.data.logos?.[0]) setSelectedLogo(res.data.logos[0].url);
+      setAvailablePosters(grids);
+      setAvailableHeroes(heroes);
+      setAvailableLogos(logos);
+      setAvailableIcons(icons);
+
+      setSelectedPoster(grids[0]?.url || null);
+      setSelectedHero(heroes[0]?.url || null);
+      setSelectedLogo(logos[0]?.url || null);
+      setSelectedIcon(icons[0]?.url || null);
     } catch (err) {
       console.error('Failed to load game assets', err);
     } finally {
@@ -756,8 +856,18 @@ export const SteamLibrary: React.FC = () => {
           })
         );
       }
+      if (selectedIcon) {
+        downloads.push(
+          api.post('/steam/grid/download', {
+            appId: newAppId,
+            assetType: 'icon',
+            imageUrl: selectedIcon,
+          })
+        );
+      }
 
       await Promise.allSettled(downloads);
+      setIconCacheBust(Date.now());
 
       setSuccessMsg(
         `Игра «${appName}» успешно добавлена в библиотеку Steam! (AppID: ${newAppId}). Для отображения перезапустите клиент Steam или Steam Deck UI.`
@@ -772,6 +882,11 @@ export const SteamLibrary: React.FC = () => {
       setSelectedPoster(null);
       setSelectedHero(null);
       setSelectedLogo(null);
+      setSelectedIcon(null);
+      setAvailablePosters([]);
+      setAvailableHeroes([]);
+      setAvailableLogos([]);
+      setAvailableIcons([]);
       setSelectedGameId(null);
 
       loadShortcuts();
@@ -805,7 +920,7 @@ export const SteamLibrary: React.FC = () => {
 
   const markArtUrlFailed = (
     thumbUrl: string,
-    kind: 'poster' | 'banner' | 'hero' | 'logo',
+    kind: ModalArtworkCategory,
     fullUrl: string
   ) => {
     setFailedArtUrls((prev) => {
@@ -818,40 +933,53 @@ export const SteamLibrary: React.FC = () => {
     if (kind === 'banner' && selectedModalBanner === fullUrl) setSelectedModalBanner(null);
     if (kind === 'hero' && selectedModalHero === fullUrl) setSelectedModalHero(null);
     if (kind === 'logo' && selectedModalLogo === fullUrl) setSelectedModalLogo(null);
+    if (kind === 'icon' && selectedModalIcon === fullUrl) setSelectedModalIcon(null);
   };
 
-  const loadArtworkCandidates = async (query: string, appId?: number | null) => {
-    if (!query && !appId) return;
+  const loadArtworkCandidates = async (query: string, appId?: number | null, exeOverride?: string) => {
+    const cleanExe = (exeOverride !== undefined ? exeOverride : modalSelectedExe)
+      .replace(/^["']+|["']+$/g, '')
+      .trim();
+    if (!query.trim() && !appId && !cleanExe) return;
     try {
       setLoadingModalArtworks(true);
       setFailedArtUrls(new Set());
+      lastSyncedExeRef.current = cleanExe;
       const res = await api.get('/steam/artwork-candidates', {
         params: {
           name: query.trim() || undefined,
           appId: appId || undefined,
+          exe: cleanExe || undefined,
         },
       });
       const data = res.data;
+      const nextIcons: ArtworkCandidate[] = data.icons || [];
       setModalArtworks({
         resolvedSteamAppId: data.resolvedSteamAppId || null,
         posters: data.posters || [],
         banners: data.banners || [],
         heroes: data.heroes || [],
         logos: data.logos || [],
+        icons: nextIcons,
       });
 
       // Auto-select first option if none is currently selected
-      if (data.posters?.length > 0 && !selectedModalPoster) {
-        setSelectedModalPoster(data.posters[0].url);
+      if (data.posters?.length > 0) {
+        setSelectedModalPoster((prev) => prev || data.posters[0].url);
       }
-      if (data.banners?.length > 0 && !selectedModalBanner) {
-        setSelectedModalBanner(data.banners[0].url);
+      if (data.banners?.length > 0) {
+        setSelectedModalBanner((prev) => prev || data.banners[0].url);
       }
-      if (data.heroes?.length > 0 && !selectedModalHero) {
-        setSelectedModalHero(data.heroes[0].url);
+      if (data.heroes?.length > 0) {
+        setSelectedModalHero((prev) => prev || data.heroes[0].url);
       }
-      if (data.logos?.length > 0 && !selectedModalLogo) {
-        setSelectedModalLogo(data.logos[0].url);
+      if (data.logos?.length > 0) {
+        setSelectedModalLogo((prev) => prev || data.logos[0].url);
+      }
+      if (nextIcons.length > 0) {
+        setSelectedModalIcon((prev) => (!prev || prev.startsWith('exe:') ? nextIcons[0].url : prev));
+      } else {
+        setSelectedModalIcon((prev) => (prev && prev.startsWith('exe:') ? null : prev));
       }
     } catch (err: any) {
       console.warn('Failed to load artwork candidates', err);
@@ -859,6 +987,62 @@ export const SteamLibrary: React.FC = () => {
       setLoadingModalArtworks(false);
     }
   };
+
+  useEffect(() => {
+    if (!smartModalOpen || !modalInstallArtwork) return;
+    const cleanExe = modalSelectedExe.replace(/^["']+|["']+$/g, '').trim();
+    if (cleanExe === lastSyncedExeRef.current) return;
+
+    const timer = setTimeout(async () => {
+      lastSyncedExeRef.current = cleanExe;
+      if (!cleanExe || !/\.exe$/i.test(cleanExe)) {
+        setModalArtworks((prev) => ({
+          ...prev,
+          icons: prev.icons.filter((ic) => ic.source !== 'exe'),
+        }));
+        setSelectedModalIcon((prev) => (prev && prev.startsWith('exe:') ? null : prev));
+        return;
+      }
+
+      const thumbUrl = `/api/steam/exe-icon?path=${encodeURIComponent(cleanExe)}`;
+      try {
+        await api.get('/steam/exe-icon', {
+          params: { path: cleanExe },
+          responseType: 'blob',
+        });
+        const exeCandidate: ArtworkCandidate = {
+          id: 'exe_icon',
+          url: `exe:${cleanExe}`,
+          thumb: thumbUrl,
+          source: 'exe',
+        };
+        setFailedArtUrls((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const u of next) {
+            if (u.startsWith('/api/steam/exe-icon')) {
+              next.delete(u);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        setModalArtworks((prev) => ({
+          ...prev,
+          icons: [exeCandidate, ...prev.icons.filter((ic) => ic.source !== 'exe')],
+        }));
+        setSelectedModalIcon((prev) => (!prev || prev.startsWith('exe:') ? exeCandidate.url : prev));
+      } catch {
+        setModalArtworks((prev) => ({
+          ...prev,
+          icons: prev.icons.filter((ic) => ic.source !== 'exe'),
+        }));
+        setSelectedModalIcon((prev) => (prev && prev.startsWith('exe:') ? null : prev));
+      }
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [smartModalOpen, modalInstallArtwork, modalSelectedExe]);
 
   const openSmartModal = async (game?: any) => {
     setModalGame(game || null);
@@ -876,50 +1060,60 @@ export const SteamLibrary: React.FC = () => {
     setSelectedModalBanner(null);
     setSelectedModalHero(null);
     setSelectedModalLogo(null);
+    setSelectedModalIcon(null);
     setFailedArtUrls(new Set());
+    lastSyncedExeRef.current = '';
     setModalArtworks({
       resolvedSteamAppId: null,
       posters: [],
       banners: [],
       heroes: [],
       logos: [],
+      icons: [],
     });
     setSmartModalOpen(true);
 
+    let resolvedExe = '';
     if (game) {
-      await scanExecutablesForPath(initialPath, game.shortcutExe, game.shortcutStartDir);
+      resolvedExe = await scanExecutablesForPath(initialPath, game.shortcutExe, game.shortcutStartDir);
     } else {
       setDetectedExes([]);
       setModalSelectedExe('');
       setModalStartDir('');
     }
 
-    if (initialName || game?.appId) {
-      loadArtworkCandidates(initialName, game?.appId);
+    if (initialName || game?.appId || resolvedExe) {
+      loadArtworkCandidates(initialName, game?.appId, resolvedExe);
     }
   };
 
-  const scanExecutablesForPath = async (dirPath: string, preferredExe?: string, preferredStartDir?: string) => {
-    if (!dirPath || dirPath.trim().length === 0) return;
+  const scanExecutablesForPath = async (
+    dirPath: string,
+    preferredExe?: string,
+    preferredStartDir?: string
+  ): Promise<string> => {
+    if (!dirPath || dirPath.trim().length === 0) return '';
+    let resolvedExe = '';
     try {
       setScanningExes(true);
       const res = await api.get('/steam/scan-executables', { params: { path: dirPath.trim() } });
       const exes = res.data.executables || [];
       setDetectedExes(exes);
       if (preferredExe) {
-        setModalSelectedExe(preferredExe);
+        resolvedExe = preferredExe;
       } else if (res.data.recommendedDisplayExe) {
-        setModalSelectedExe(res.data.recommendedDisplayExe);
+        resolvedExe = res.data.recommendedDisplayExe;
       } else if (exes.length > 0) {
-        setModalSelectedExe(exes[0].displayPath);
+        resolvedExe = exes[0].displayPath;
       } else {
-        setModalSelectedExe('');
         setShowManualExeInput(true);
       }
+      setModalSelectedExe(resolvedExe);
       setModalStartDir(preferredStartDir || res.data.startDir || dirPath);
     } catch (err: any) {
       console.warn('Scan executables error', err);
       if (preferredExe) {
+        resolvedExe = preferredExe;
         setModalSelectedExe(preferredExe);
         setModalStartDir(preferredStartDir || dirPath);
       }
@@ -927,6 +1121,7 @@ export const SteamLibrary: React.FC = () => {
     } finally {
       setScanningExes(false);
     }
+    return resolvedExe;
   };
 
   const handleSmartAddSubmit = async (e: React.FormEvent) => {
@@ -957,9 +1152,12 @@ export const SteamLibrary: React.FC = () => {
               banner: selectedModalBanner || undefined,
               hero: selectedModalHero || undefined,
               logo: selectedModalLogo || undefined,
+              icon: selectedModalIcon || undefined,
             }
           : undefined,
       });
+
+      setIconCacheBust(Date.now());
 
       // Automatically restart Steam so SteamOS reloads on the fly
       try {
@@ -1107,6 +1305,7 @@ export const SteamLibrary: React.FC = () => {
   const visibleBanners = modalArtworks.banners.filter((item) => !failedArtUrls.has(item.thumb));
   const visibleHeroes = modalArtworks.heroes.filter((item) => !failedArtUrls.has(item.thumb));
   const visibleLogos = modalArtworks.logos.filter((item) => !failedArtUrls.has(item.thumb));
+  const visibleIcons = modalArtworks.icons.filter((item) => !failedArtUrls.has(item.thumb));
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 animate-in fade-in duration-300">
@@ -1649,7 +1848,7 @@ export const SteamLibrary: React.FC = () => {
                           <span>Обложки SteamGridDB</span>
                         </h4>
                         <p className="text-xs text-slate-400 mt-1">
-                          Найдите игру по названию, чтобы привязать постер (600×900), баннер Hero и логотип.
+                          Найдите игру по названию, чтобы привязать постер (600×900), баннер Hero, логотип и значок.
                         </p>
                       </div>
 
@@ -1705,7 +1904,7 @@ export const SteamLibrary: React.FC = () => {
                         <Loader2 className="w-5 h-5 text-steam-blue animate-spin mb-2" />
                         <span>Загрузка доступных артов...</span>
                       </div>
-                    ) : selectedPoster ? (
+                    ) : (selectedPoster || selectedHero || selectedLogo || selectedIcon) ? (
                       <div className="space-y-2.5 pt-2 border-t border-steam-border/60">
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-semibold text-slate-300">Выбранные обложки:</span>
@@ -1715,6 +1914,7 @@ export const SteamLibrary: React.FC = () => {
                               setSelectedPoster(null);
                               setSelectedHero(null);
                               setSelectedLogo(null);
+                              setSelectedIcon(null);
                               setSelectedGameId(null);
                             }}
                             className="text-[11px] text-rose-400 hover:text-rose-300 cursor-pointer"
@@ -1723,22 +1923,83 @@ export const SteamLibrary: React.FC = () => {
                           </button>
                         </div>
                         <div className="grid grid-cols-2 gap-2.5 items-start">
-                          <div className="aspect-[2/3] bg-slate-900 rounded-lg overflow-hidden border border-steam-border">
-                            <img src={selectedPoster} alt="Poster" className="w-full h-full object-cover" />
-                          </div>
-                          {selectedHero && (
+                          {selectedPoster && (
+                            <div className="aspect-[2/3] bg-slate-900 rounded-lg overflow-hidden border border-steam-border">
+                              <img src={selectedPoster} alt="Poster" className="w-full h-full object-cover" />
+                            </div>
+                          )}
+                          {(selectedHero || selectedLogo || selectedIcon) && (
                             <div className="space-y-2">
-                              <div className="aspect-[16/9] bg-slate-900 rounded-lg overflow-hidden border border-steam-border">
-                                <img src={selectedHero} alt="Hero" className="w-full h-full object-cover" />
-                              </div>
+                              {selectedHero && (
+                                <div className="aspect-[16/9] bg-slate-900 rounded-lg overflow-hidden border border-steam-border">
+                                  <img src={selectedHero} alt="Hero" className="w-full h-full object-cover" />
+                                </div>
+                              )}
                               {selectedLogo && (
                                 <div className="aspect-[16/9] bg-slate-950 rounded-lg overflow-hidden border border-steam-border p-2 flex items-center justify-center">
                                   <img src={selectedLogo} alt="Logo" className="max-w-full max-h-full object-contain" />
                                 </div>
                               )}
+                              {selectedIcon && (
+                                <div className="flex items-center gap-2 p-1.5 rounded-lg bg-slate-950/90 border border-steam-border">
+                                  <div
+                                    className="w-10 h-10 rounded-md border border-steam-border/70 p-1 flex items-center justify-center flex-shrink-0"
+                                    style={ICON_CHECKER_STYLE}
+                                  >
+                                    <img src={selectedIcon} alt="Icon" className="w-full h-full object-contain" />
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-[11px] font-semibold text-slate-200 truncate">Значок</div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedIcon(null)}
+                                      className="text-[10px] text-rose-400 hover:text-rose-300 cursor-pointer"
+                                    >
+                                      Убрать
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
+                        {availableIcons.length > 0 && (
+                          <div className="pt-2 border-t border-steam-border/50 space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] text-slate-400">
+                              <span>Значки ({availableIcons.length}):</span>
+                              {selectedIcon && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedIcon(null)}
+                                  className="text-[10px] text-slate-400 hover:text-white cursor-pointer"
+                                >
+                                  Без значка
+                                </button>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-5 gap-1.5 max-h-24 overflow-y-auto pr-0.5">
+                              {availableIcons.slice(0, 15).map((ic) => {
+                                const isSel = selectedIcon === ic.url;
+                                return (
+                                  <button
+                                    key={ic.id}
+                                    type="button"
+                                    onClick={() => setSelectedIcon(isSel ? null : ic.url)}
+                                    style={ICON_CHECKER_STYLE}
+                                    className={`aspect-square rounded-lg p-1 bg-slate-950/90 border flex items-center justify-center cursor-pointer transition-all ${
+                                      isSel
+                                        ? 'border-steam-cyan ring-1 ring-steam-cyan/60'
+                                        : 'border-steam-border/70 hover:border-slate-500'
+                                    }`}
+                                    title="Выбрать значок"
+                                  >
+                                    <img src={ic.thumb} alt="Icon option" className="w-full h-full object-contain" />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="flex-1 min-h-[150px] rounded-xl border border-dashed border-steam-border/70 bg-slate-900/30 p-4 flex flex-col items-center justify-center text-center gap-2">
@@ -1822,9 +2083,20 @@ export const SteamLibrary: React.FC = () => {
                               <div className="flex items-center gap-2.5 min-w-0">
                                 {s.appid && (
                                   <img
-                                    src={`/api/steam/grid-image/${s.appid}`}
+                                    src={`/api/steam/grid-image/${s.appid}?t=${iconCacheBust}`}
                                     alt={s.AppName}
                                     className="w-12 h-6 rounded object-cover border border-steam-border/70 flex-shrink-0 bg-slate-900"
+                                    onError={(e) => {
+                                      (e.currentTarget as HTMLElement).style.display = 'none';
+                                    }}
+                                  />
+                                )}
+                                {s.appid && s.icon && (
+                                  <img
+                                    src={`/api/steam/grid-image/${s.appid}?type=icon&t=${iconCacheBust}`}
+                                    alt=""
+                                    title="Установлен значок"
+                                    className="w-6 h-6 rounded object-contain border border-steam-border/70 flex-shrink-0 bg-slate-950 p-0.5"
                                     onError={(e) => {
                                       (e.currentTarget as HTMLElement).style.display = 'none';
                                     }}
@@ -1905,9 +2177,20 @@ export const SteamLibrary: React.FC = () => {
                           <div className="flex items-center gap-2.5 min-w-0">
                             {s.appid && (
                               <img
-                                src={`/api/steam/grid-image/${s.appid}`}
+                                src={`/api/steam/grid-image/${s.appid}?t=${iconCacheBust}`}
                                 alt={s.AppName}
                                 className="w-12 h-6 rounded object-cover border border-steam-border/70 flex-shrink-0 bg-slate-900"
+                                onError={(e) => {
+                                  (e.currentTarget as HTMLElement).style.display = 'none';
+                                }}
+                              />
+                            )}
+                            {s.appid && s.icon && (
+                              <img
+                                src={`/api/steam/grid-image/${s.appid}?type=icon&t=${iconCacheBust}`}
+                                alt=""
+                                title="Установлен значок"
+                                className="w-6 h-6 rounded object-contain border border-steam-border/70 flex-shrink-0 bg-slate-950 p-0.5"
                                 onError={(e) => {
                                   (e.currentTarget as HTMLElement).style.display = 'none';
                                 }}
@@ -2200,7 +2483,7 @@ export const SteamLibrary: React.FC = () => {
                         Установить и настроить обложки для Steam
                       </span>
                       <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
-                        Постер (600×900), баннер (460×215), фоновый арт Hero (1920×620) и логотип в папку grid Steam.
+                        Постер (600×900), баннер (460×215), фоновый арт Hero (1920×620), логотип и значок (иконка) в папку grid Steam.
                       </p>
                     </div>
                   </label>
@@ -2250,18 +2533,19 @@ export const SteamLibrary: React.FC = () => {
                     </div>
 
                     {/* Category tabs */}
-                    <div className="grid grid-cols-2 sm:flex sm:items-center gap-1 p-1 bg-slate-900/80 rounded-xl border border-steam-border text-xs min-w-0">
+                    <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-900/80 rounded-xl border border-steam-border text-xs min-w-0">
                       {([
                         { key: 'poster', label: 'Постер', count: visiblePosters.length, selected: selectedModalPoster },
                         { key: 'banner', label: 'Баннер', count: visibleBanners.length, selected: selectedModalBanner },
                         { key: 'hero', label: 'Hero', count: visibleHeroes.length, selected: selectedModalHero },
                         { key: 'logo', label: 'Лого', count: visibleLogos.length, selected: selectedModalLogo },
+                        { key: 'icon', label: 'Значок', count: visibleIcons.length, selected: selectedModalIcon },
                       ] as const).map((tab) => (
                         <button
                           key={tab.key}
                           type="button"
                           onClick={() => setModalArtworkTab(tab.key)}
-                          className={`sm:flex-1 min-w-0 py-1.5 px-2 rounded-lg font-medium transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer ${
+                          className={`flex-1 min-w-[calc(33%-0.25rem)] sm:min-w-0 py-1.5 px-2 rounded-lg font-medium transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer ${
                             modalArtworkTab === tab.key
                               ? 'bg-steam-blue text-white shadow-sm'
                               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
@@ -2295,6 +2579,7 @@ export const SteamLibrary: React.FC = () => {
                               emptyText: 'Постеры не найдены. Попробуйте изменить поисковый запрос выше.',
                               gridClass: 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5 p-1',
                               cardClass: 'aspect-[2/3] bg-slate-950',
+                              cardStyle: undefined as React.CSSProperties | undefined,
                               imgClass: 'w-full h-full object-cover',
                               alt: 'Poster',
                             },
@@ -2305,6 +2590,7 @@ export const SteamLibrary: React.FC = () => {
                               emptyText: 'Баннеры не найдены. Попробуйте изменить поисковый запрос выше.',
                               gridClass: 'grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-1',
                               cardClass: 'aspect-[460/215] bg-slate-950',
+                              cardStyle: undefined as React.CSSProperties | undefined,
                               imgClass: 'w-full h-full object-cover',
                               alt: 'Banner',
                             },
@@ -2315,6 +2601,7 @@ export const SteamLibrary: React.FC = () => {
                               emptyText: 'Фоны Hero не найдены. Попробуйте изменить поисковый запрос выше.',
                               gridClass: 'grid grid-cols-2 gap-2.5 p-1',
                               cardClass: 'aspect-[16/9] bg-slate-950',
+                              cardStyle: undefined as React.CSSProperties | undefined,
                               imgClass: 'w-full h-full object-cover',
                               alt: 'Hero',
                             },
@@ -2325,8 +2612,20 @@ export const SteamLibrary: React.FC = () => {
                               emptyText: 'Логотипы не найдены. Попробуйте изменить поисковый запрос выше.',
                               gridClass: 'grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-1',
                               cardClass: 'aspect-[16/9] bg-slate-950/80 p-2 flex items-center justify-center',
+                              cardStyle: undefined as React.CSSProperties | undefined,
                               imgClass: 'max-w-full max-h-full object-contain',
                               alt: 'Logo',
+                            },
+                            icon: {
+                              items: visibleIcons,
+                              selectedUrl: selectedModalIcon,
+                              onSelect: setSelectedModalIcon,
+                              emptyText: 'Значки не найдены. Выберите .exe с иконкой или измените поисковый запрос.',
+                              gridClass: 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5 p-1',
+                              cardClass: 'aspect-square bg-slate-950/90 p-2.5 flex items-center justify-center',
+                              cardStyle: ICON_CHECKER_STYLE as React.CSSProperties | undefined,
+                              imgClass: 'max-w-full max-h-full w-full h-full object-contain',
+                              alt: 'Icon',
                             },
                           }[modalArtworkTab];
 
@@ -2347,6 +2646,7 @@ export const SteamLibrary: React.FC = () => {
                                     key={item.id}
                                     data-artwork-card
                                     onClick={() => galleryConfig.onSelect(isSelected ? null : item.url)}
+                                    style={galleryConfig.cardStyle}
                                     className={`group relative rounded-lg overflow-hidden border-2 transition-all cursor-pointer min-w-0 max-w-full ${galleryConfig.cardClass} ${
                                       isSelected
                                         ? 'border-steam-cyan ring-2 ring-steam-cyan/50 shadow-md shadow-cyan-500/30'
@@ -2363,10 +2663,12 @@ export const SteamLibrary: React.FC = () => {
                                       className={`absolute top-1 left-1 text-[9px] px-1 py-0.2 rounded font-semibold uppercase ${
                                         item.source === 'steam'
                                           ? 'bg-steam-blue text-white'
-                                          : 'bg-amber-600/90 text-white'
+                                          : item.source === 'exe'
+                                            ? 'bg-emerald-600/90 text-white'
+                                            : 'bg-amber-600/90 text-white'
                                       }`}
                                     >
-                                      {item.source === 'steam' ? 'Steam' : 'SGDB'}
+                                      {item.source === 'steam' ? 'Steam' : item.source === 'exe' ? 'EXE' : 'SGDB'}
                                     </span>
                                     {isSelected && (
                                       <div className="absolute top-1 right-1 w-5 h-5 rounded-full bg-steam-cyan text-slate-950 flex items-center justify-center shadow">
@@ -2398,8 +2700,11 @@ export const SteamLibrary: React.FC = () => {
                         <span className={`px-2 py-0.5 rounded bg-slate-800/80 text-[10px] ${selectedModalLogo ? 'text-emerald-400 font-medium' : 'text-slate-500'}`}>
                           Лого {selectedModalLogo ? '✓' : '—'}
                         </span>
+                        <span className={`px-2 py-0.5 rounded bg-slate-800/80 text-[10px] ${selectedModalIcon ? 'text-emerald-400 font-medium' : 'text-slate-500'}`}>
+                          Значок {selectedModalIcon ? '✓' : '—'}
+                        </span>
                       </div>
-                      {(selectedModalPoster || selectedModalBanner || selectedModalHero || selectedModalLogo) && (
+                      {(selectedModalPoster || selectedModalBanner || selectedModalHero || selectedModalLogo || selectedModalIcon) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -2407,6 +2712,7 @@ export const SteamLibrary: React.FC = () => {
                             setSelectedModalBanner(null);
                             setSelectedModalHero(null);
                             setSelectedModalLogo(null);
+                            setSelectedModalIcon(null);
                           }}
                           className="text-[10px] text-rose-400 hover:text-rose-300 cursor-pointer whitespace-nowrap flex-shrink-0"
                         >
@@ -2567,6 +2873,222 @@ export const SteamLibrary: React.FC = () => {
                   placeholder="/mnt/game_data/Games/Game"
                   className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-xs sm:text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
                 />
+              </div>
+
+              {/* Shortcut Icon Editor */}
+              <div className="p-3.5 rounded-xl bg-steam-nav/80 border border-steam-border space-y-3 min-w-0">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                    <ImageIcon className="w-3.5 h-3.5 text-steam-cyan flex-shrink-0" />
+                    <span>Значок ярлыка (Icon)</span>
+                  </label>
+                  {editIconMode !== 'keep' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditIconMode('keep');
+                        setEditIconValue('');
+                        setEditPreviewIconFailed(false);
+                      }}
+                      className="text-[11px] text-slate-400 hover:text-white underline cursor-pointer"
+                    >
+                      Отменить изменение
+                    </button>
+                  )}
+                </div>
+
+                {(() => {
+                  const trimmedVal = editIconValue.trim();
+                  let previewSrc: string | null = null;
+                  let previewFailed = false;
+                  if (editIconMode === 'keep' && editTarget.appid) {
+                    previewSrc = `/api/steam/grid-image/${editTarget.appid}?type=icon&t=${iconCacheBust}`;
+                    previewFailed = editSavedIconFailed;
+                  } else if (editIconMode === 'set' && trimmedVal) {
+                    previewSrc = trimmedVal.startsWith('exe:')
+                      ? `/api/steam/exe-icon?path=${encodeURIComponent(trimmedVal.slice(4).trim())}`
+                      : trimmedVal;
+                    previewFailed = editPreviewIconFailed;
+                  }
+
+                  const statusText =
+                    editIconMode === 'clear'
+                      ? 'Значок будет удалён при сохранении'
+                      : editIconMode === 'set'
+                        ? trimmedVal.startsWith('exe:')
+                          ? 'Будет извлечён из .exe при сохранении'
+                          : 'Будет загружен по указанной ссылке при сохранении'
+                        : previewFailed
+                          ? 'Значок не установлен'
+                          : 'Текущий сохранённый значок';
+
+                  return (
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className="w-14 h-14 rounded-xl border border-steam-border bg-slate-950/90 p-1.5 flex items-center justify-center flex-shrink-0 overflow-hidden"
+                        style={ICON_CHECKER_STYLE}
+                      >
+                        {previewSrc && !previewFailed ? (
+                          <img
+                            src={previewSrc}
+                            alt="Shortcut Icon"
+                            className="w-full h-full object-contain"
+                            onError={() => {
+                              if (editIconMode === 'keep') {
+                                setEditSavedIconFailed(true);
+                              } else {
+                                setEditPreviewIconFailed(true);
+                              }
+                            }}
+                          />
+                        ) : (
+                          <ImageIcon className="w-6 h-6 text-slate-600" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div
+                          className={`text-xs font-medium truncate ${
+                            editIconMode === 'clear'
+                              ? 'text-rose-300'
+                              : editIconMode === 'set'
+                                ? 'text-emerald-300'
+                                : previewFailed
+                                  ? 'text-slate-400'
+                                  : 'text-slate-200'
+                          }`}
+                        >
+                          {statusText}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const cleanExe = editExe.replace(/^["']+|["']+$/g, '').trim();
+                              if (!cleanExe) return;
+                              setEditIconMode('set');
+                              setEditIconValue(`exe:${cleanExe}`);
+                              setEditPreviewIconFailed(false);
+                            }}
+                            disabled={savingEdit || !editExe.trim().toLowerCase().endsWith('.exe')}
+                            title={
+                              editExe.trim().toLowerCase().endsWith('.exe')
+                                ? 'Извлечь встроенную иконку из .exe'
+                                : 'Доступно только для .exe файлов'
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            Взять из .exe
+                          </button>
+                          <button
+                            type="button"
+                            onClick={searchEditGridIcons}
+                            disabled={savingEdit || loadingEditGridIcons || !editAppName.trim()}
+                            className="px-2.5 py-1 rounded-lg bg-steam-blue/20 hover:bg-steam-blue/30 text-steam-cyan border border-steam-blue/30 text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          >
+                            {loadingEditGridIcons ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Search className="w-3 h-3" />
+                            )}
+                            <span>SteamGridDB</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditIconMode('clear');
+                              setEditIconValue('');
+                              setEditPreviewIconFailed(false);
+                            }}
+                            disabled={savingEdit}
+                            className="px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                          >
+                            Очистить
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <input
+                  type="text"
+                  value={editIconValue}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setEditIconValue(val);
+                    setEditPreviewIconFailed(false);
+                    setEditIconMode(val.trim() ? 'set' : 'keep');
+                  }}
+                  placeholder="URL значка (https://...) или exe:/путь/к/игре.exe"
+                  className="w-full min-w-0 max-w-full bg-slate-900/80 text-slate-100 placeholder-slate-500 text-xs rounded-lg px-3 py-2 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                />
+
+                {editGridPickerOpen && (
+                  <div className="pt-2 border-t border-steam-border/60 space-y-2 min-w-0">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                      <span>Значки SteamGridDB:</span>
+                      <button
+                        type="button"
+                        onClick={() => setEditGridPickerOpen(false)}
+                        className="text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        Скрыть
+                      </button>
+                    </div>
+                    {editGridGames.length > 1 && (
+                      <select
+                        value={editGridSelectedGameId ?? ''}
+                        onChange={(e) => {
+                          const gid = Number(e.target.value);
+                          if (gid) loadEditGridIconsForGame(gid);
+                        }}
+                        className="w-full bg-slate-900 text-slate-200 text-xs rounded-lg px-2.5 py-1.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                      >
+                        {editGridGames.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {loadingEditGridIcons ? (
+                      <div className="py-4 flex items-center justify-center gap-2 text-xs text-slate-400">
+                        <Loader2 className="w-4 h-4 animate-spin text-steam-cyan" />
+                        <span>Загрузка значков...</span>
+                      </div>
+                    ) : editGridIcons.length === 0 ? (
+                      <div className="py-3 text-center text-[11px] text-slate-500">
+                        Значки в SteamGridDB не найдены.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-5 sm:grid-cols-6 gap-2 max-h-36 overflow-y-auto p-1">
+                        {editGridIcons.map((ic) => {
+                          const isSelected = editIconMode === 'set' && editIconValue === ic.url;
+                          return (
+                            <button
+                              key={ic.id}
+                              type="button"
+                              onClick={() => {
+                                setEditIconMode('set');
+                                setEditIconValue(ic.url);
+                                setEditPreviewIconFailed(false);
+                              }}
+                              style={ICON_CHECKER_STYLE}
+                              className={`aspect-square rounded-lg p-1.5 bg-slate-950/90 border flex items-center justify-center cursor-pointer transition-all ${
+                                isSelected
+                                  ? 'border-steam-cyan ring-2 ring-steam-cyan/50'
+                                  : 'border-steam-border/70 hover:border-slate-500'
+                              }`}
+                              title="Выбрать значок"
+                            >
+                              <img src={ic.thumb} alt="Icon" className="w-full h-full object-contain" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="p-2.5 rounded-xl bg-steam-blue/10 border border-steam-blue/20 text-[11px] text-slate-300 flex items-start gap-2 min-w-0">

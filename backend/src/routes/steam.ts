@@ -619,7 +619,7 @@ function readAllParsedShortcuts(): ParsedShortcutEntry[] {
   return results;
 }
 
-export type GridArtworkType = 'banner' | 'hero' | 'poster' | 'logo';
+export type GridArtworkType = 'banner' | 'hero' | 'poster' | 'logo' | 'icon';
 
 function findLocalGridArtworkFile(
   appId: number,
@@ -630,17 +630,20 @@ function findLocalGridArtworkFile(
 
   const shortId = String(numId);
   const longId = ((BigInt(numId) << 32n) | 0x02000000n).toString();
+  const defaultOrder: GridArtworkType[] = ['banner', 'hero', 'poster', 'logo', 'icon'];
   const typesOrder: GridArtworkType[] = preferredType
-    ? [preferredType, ...(['banner', 'hero', 'poster', 'logo'] as GridArtworkType[]).filter((t) => t !== preferredType)]
-    : ['banner', 'hero', 'poster', 'logo'];
+    ? [preferredType, ...defaultOrder.filter((t) => t !== preferredType)]
+    : defaultOrder;
 
   const suffixMap: Record<GridArtworkType, string> = {
     banner: '',
     hero: '_hero',
     poster: 'p',
     logo: '_logo',
+    icon: '_icon',
   };
-  const exts = ['.jpg', '.png', '.jpeg', '.webp'];
+  const defaultExts = ['.jpg', '.png', '.jpeg', '.webp'];
+  const iconExts = ['.png', '.ico', '.jpg', '.jpeg', '.webp'];
 
   const primary = findSteamUserConfigDir();
   const allDirs = findAllSteamUserConfigDirs();
@@ -652,6 +655,7 @@ function findLocalGridArtworkFile(
     if (!fs.existsSync(dir.gridDir)) continue;
     for (const type of typesOrder) {
       const suffix = suffixMap[type];
+      const exts = type === 'icon' ? iconExts : defaultExts;
       for (const idPrefix of [shortId, longId]) {
         for (const ext of exts) {
           const candidate = path.join(dir.gridDir, `${idPrefix}${suffix}${ext}`);
@@ -1792,6 +1796,521 @@ export function scanGameExecutables(gameDir: string): {
   };
 }
 
+export interface ExtractedExeIcon {
+  buffer: Buffer;
+  ext: 'png' | 'ico';
+  mime: 'image/png' | 'image/x-icon';
+}
+
+const MAX_PE_RSRC_READ = 16 * 1024 * 1024; // 16 MB safety limit
+
+function readFileSliceSync(fd: number, offset: number, length: number, fileSize: number): Buffer | null {
+  if (offset < 0 || length <= 0 || offset >= fileSize || length > MAX_PE_RSRC_READ) {
+    return null;
+  }
+  const toRead = Math.min(length, fileSize - offset);
+  if (toRead <= 0) return null;
+  const buf = Buffer.allocUnsafe(toRead);
+  let totalRead = 0;
+  while (totalRead < toRead) {
+    const bytesRead = fs.readSync(fd, buf, totalRead, toRead - totalRead, offset + totalRead);
+    if (bytesRead <= 0) break;
+    totalRead += bytesRead;
+  }
+  return totalRead > 0 ? (totalRead === toRead ? buf : buf.subarray(0, totalRead)) : null;
+}
+
+export function extractExeIconBuffer(exeInternalPath: string): ExtractedExeIcon | null {
+  if (!exeInternalPath) return null;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(exeInternalPath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size < 64) {
+      return null;
+    }
+
+    const dosHdr = readFileSliceSync(fd, 0, 64, stat.size);
+    if (!dosHdr || dosHdr.length < 64 || dosHdr.readUInt16LE(0) !== 0x5a4d) {
+      return null;
+    }
+
+    const peOffset = dosHdr.readUInt32LE(0x3c);
+    if (peOffset < 64 || peOffset + 24 > stat.size) {
+      return null;
+    }
+
+    const peHdr = readFileSliceSync(fd, peOffset, 24, stat.size);
+    if (!peHdr || peHdr.length < 24 || peHdr.readUInt32LE(0) !== 0x00004550) {
+      return null;
+    }
+
+    const numberOfSections = peHdr.readUInt16LE(6);
+    const sizeOfOptionalHeader = peHdr.readUInt16LE(20);
+    if (numberOfSections === 0 || numberOfSections > 128 || sizeOfOptionalHeader < 96) {
+      return null;
+    }
+
+    const optOffset = peOffset + 24;
+    if (optOffset + sizeOfOptionalHeader > stat.size) {
+      return null;
+    }
+
+    const optHdr = readFileSliceSync(fd, optOffset, sizeOfOptionalHeader, stat.size);
+    if (!optHdr || optHdr.length < sizeOfOptionalHeader) {
+      return null;
+    }
+
+    const magic = optHdr.readUInt16LE(0);
+    let numRvaOffset = 0;
+    let dataDirOffset = 0;
+    if (magic === 0x010b) {
+      // PE32
+      numRvaOffset = 92;
+      dataDirOffset = 96;
+    } else if (magic === 0x020b) {
+      // PE32+
+      numRvaOffset = 108;
+      dataDirOffset = 112;
+    } else {
+      return null;
+    }
+
+    if (sizeOfOptionalHeader < dataDirOffset + 24) {
+      return null;
+    }
+    const numberOfRvaAndSizes = optHdr.readUInt32LE(numRvaOffset);
+    if (numberOfRvaAndSizes < 3) {
+      return null;
+    }
+
+    const resRva = optHdr.readUInt32LE(dataDirOffset + 16);
+    const resSize = optHdr.readUInt32LE(dataDirOffset + 20);
+    if (!resRva || !resSize) {
+      return null;
+    }
+
+    const secTableOffset = optOffset + sizeOfOptionalHeader;
+    const secTableSize = numberOfSections * 40;
+    const secTable = readFileSliceSync(fd, secTableOffset, secTableSize, stat.size);
+    if (!secTable || secTable.length < secTableSize) {
+      return null;
+    }
+
+    interface PeSection {
+      virtualSize: number;
+      virtualAddress: number;
+      sizeOfRawData: number;
+      pointerToRawData: number;
+    }
+    const sections: PeSection[] = [];
+    for (let i = 0; i < numberOfSections; i++) {
+      const base = i * 40;
+      sections.push({
+        virtualSize: secTable.readUInt32LE(base + 8),
+        virtualAddress: secTable.readUInt32LE(base + 12),
+        sizeOfRawData: secTable.readUInt32LE(base + 16),
+        pointerToRawData: secTable.readUInt32LE(base + 20),
+      });
+    }
+
+    const rvaToFileOffset = (rva: number): number | null => {
+      for (const s of sections) {
+        const span = Math.max(s.virtualSize, s.sizeOfRawData);
+        if (rva >= s.virtualAddress && rva < s.virtualAddress + span) {
+          const delta = rva - s.virtualAddress;
+          if (delta < s.sizeOfRawData && s.pointerToRawData > 0) {
+            return s.pointerToRawData + delta;
+          }
+        }
+      }
+      return null;
+    };
+
+    // Ensure .rsrc region exists in file
+    if (rvaToFileOffset(resRva) === null) {
+      return null;
+    }
+
+    interface ResourceDirEntry {
+      isNamed: boolean;
+      id: number;
+      isDir: boolean;
+      offsetToData: number;
+    }
+
+    const readResourceDirEntries = (dirRelOffset: number): ResourceDirEntry[] => {
+      const dirFileOffset = rvaToFileOffset(resRva + dirRelOffset);
+      if (dirFileOffset === null) return [];
+      const hdr = readFileSliceSync(fd!, dirFileOffset, 16, stat.size);
+      if (!hdr || hdr.length < 16) return [];
+      const numNamed = hdr.readUInt16LE(12);
+      const numId = hdr.readUInt16LE(14);
+      const total = Math.min(numNamed + numId, 4096);
+      if (total === 0) return [];
+      const entriesBuf = readFileSliceSync(fd!, dirFileOffset + 16, total * 8, stat.size);
+      if (!entriesBuf) return [];
+      const count = Math.floor(entriesBuf.length / 8);
+      const entries: ResourceDirEntry[] = [];
+      for (let i = 0; i < count; i++) {
+        const nameRaw = entriesBuf.readUInt32LE(i * 8);
+        const dataRaw = entriesBuf.readUInt32LE(i * 8 + 4);
+        const isNamed = (nameRaw & 0x80000000) !== 0;
+        const isDir = (dataRaw & 0x80000000) !== 0;
+        entries.push({
+          isNamed,
+          id: isNamed ? 0 : nameRaw & 0xffff,
+          isDir,
+          offsetToData: dataRaw & 0x7fffffff,
+        });
+      }
+      return entries;
+    };
+
+    const readResourceData = (dataEntryRelOffset: number): Buffer | null => {
+      const entryFileOffset = rvaToFileOffset(resRva + dataEntryRelOffset);
+      if (entryFileOffset === null) return null;
+      const entryBuf = readFileSliceSync(fd!, entryFileOffset, 16, stat.size);
+      if (!entryBuf || entryBuf.length < 16) return null;
+      const dataRva = entryBuf.readUInt32LE(0);
+      const dataSize = entryBuf.readUInt32LE(4);
+      if (!dataRva || dataSize === 0 || dataSize > MAX_PE_RSRC_READ) return null;
+      const dataFileOffset = rvaToFileOffset(dataRva);
+      if (dataFileOffset === null) return null;
+      return readFileSliceSync(fd!, dataFileOffset, dataSize, stat.size);
+    };
+
+    const readLeafData = (entry: ResourceDirEntry): Buffer | null => {
+      if (!entry.isDir) {
+        return readResourceData(entry.offsetToData);
+      }
+      const langEntries = readResourceDirEntries(entry.offsetToData);
+      for (const lang of langEntries) {
+        if (!lang.isDir) {
+          const data = readResourceData(lang.offsetToData);
+          if (data && data.length > 0) return data;
+        }
+      }
+      return null;
+    };
+
+    const rootEntries = readResourceDirEntries(0);
+    const groupIconDir = rootEntries.find((e) => !e.isNamed && e.id === 14 && e.isDir);
+    const iconDir = rootEntries.find((e) => !e.isNamed && e.id === 3 && e.isDir);
+    if (!groupIconDir || !iconDir) {
+      return null;
+    }
+
+    const groupNameEntries = readResourceDirEntries(groupIconDir.offsetToData);
+    const iconIdEntries = readResourceDirEntries(iconDir.offsetToData);
+
+    for (const groupEntry of groupNameEntries) {
+      const groupData = readLeafData(groupEntry);
+      if (!groupData || groupData.length < 20) continue;
+      const idType = groupData.readUInt16LE(2);
+      const idCount = groupData.readUInt16LE(4);
+      if (idType !== 1 || idCount === 0) continue;
+
+      const validCount = Math.min(idCount, Math.floor((groupData.length - 6) / 14));
+      const candidates: Array<{
+        bWidth: number;
+        bHeight: number;
+        bColorCount: number;
+        wPlanes: number;
+        wBitCount: number;
+        dwBytesInRes: number;
+        nID: number;
+        dimScore: number;
+      }> = [];
+
+      for (let i = 0; i < validCount; i++) {
+        const off = 6 + i * 14;
+        const bWidth = groupData.readUInt8(off);
+        const bHeight = groupData.readUInt8(off + 1);
+        const bColorCount = groupData.readUInt8(off + 2);
+        const wPlanes = groupData.readUInt16LE(off + 4);
+        const wBitCount = groupData.readUInt16LE(off + 6);
+        const dwBytesInRes = groupData.readUInt32LE(off + 8);
+        const nID = groupData.readUInt16LE(off + 12);
+        const width = bWidth === 0 ? 256 : bWidth;
+        const height = bHeight === 0 ? 256 : bHeight;
+        candidates.push({
+          bWidth,
+          bHeight,
+          bColorCount,
+          wPlanes,
+          wBitCount,
+          dwBytesInRes,
+          nID,
+          dimScore: Math.max(width, height),
+        });
+      }
+
+      candidates.sort((a, b) => {
+        if (b.dimScore !== a.dimScore) return b.dimScore - a.dimScore;
+        if (b.wBitCount !== a.wBitCount) return b.wBitCount - a.wBitCount;
+        return b.dwBytesInRes - a.dwBytesInRes;
+      });
+
+      for (const cand of candidates) {
+        const rtIconEntry = iconIdEntries.find((e) => !e.isNamed && e.id === cand.nID);
+        if (!rtIconEntry) continue;
+        const iconBytes = readLeafData(rtIconEntry);
+        if (!iconBytes || iconBytes.length < 8) continue;
+
+        // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+        if (
+          iconBytes[0] === 0x89 &&
+          iconBytes[1] === 0x50 &&
+          iconBytes[2] === 0x4e &&
+          iconBytes[3] === 0x47 &&
+          iconBytes[4] === 0x0d &&
+          iconBytes[5] === 0x0a &&
+          iconBytes[6] === 0x1a &&
+          iconBytes[7] === 0x0a
+        ) {
+          return { buffer: iconBytes, ext: 'png', mime: 'image/png' };
+        }
+
+        // Wrap raw DIB/icon data in a valid .ico container (6-byte ICONDIR + 16-byte ICONDIRENTRY)
+        const icoDir = Buffer.alloc(6);
+        icoDir.writeUInt16LE(0, 0); // Reserved
+        icoDir.writeUInt16LE(1, 2); // Type = 1 (ICO)
+        icoDir.writeUInt16LE(1, 4); // Count = 1
+
+        let bitCount = cand.wBitCount;
+        if (!bitCount && iconBytes.length >= 16 && iconBytes.readUInt32LE(0) === 40) {
+          bitCount = iconBytes.readUInt16LE(14);
+        }
+
+        const icoEntry = Buffer.alloc(16);
+        icoEntry.writeUInt8(cand.bWidth, 0);
+        icoEntry.writeUInt8(cand.bHeight, 1);
+        icoEntry.writeUInt8(cand.bColorCount, 2);
+        icoEntry.writeUInt8(0, 3);
+        icoEntry.writeUInt16LE(cand.wPlanes || 1, 4);
+        icoEntry.writeUInt16LE(bitCount || 32, 6);
+        icoEntry.writeUInt32LE(iconBytes.length, 8);
+        icoEntry.writeUInt32LE(22, 12);
+
+        return {
+          buffer: Buffer.concat([icoDir, icoEntry, iconBytes]),
+          ext: 'ico',
+          mime: 'image/x-icon',
+        };
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function isAllowedGameExePath(internalPath: string): boolean {
+  try {
+    if (!internalPath || path.extname(internalPath).toLowerCase() !== '.exe') {
+      return false;
+    }
+    if (!fs.existsSync(internalPath)) {
+      return false;
+    }
+    const stat = fs.statSync(internalPath);
+    if (!stat.isFile()) {
+      return false;
+    }
+
+    const realFile = fs.realpathSync(internalPath);
+    const cleanFile = toCleanPath(realFile);
+
+    const candidateRoots = [
+      ...getCustomGamesDirs(),
+      ...findSteamLibraryFolders(),
+      '/mnt/game_data',
+      '/host_root/mnt/game_data',
+    ];
+
+    const isInsideRoot = (target: string, root: string): boolean => {
+      const resolvedTarget = path.resolve(target);
+      const resolvedRoot = path.resolve(root);
+      const rel = path.relative(
+        process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot,
+        process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget
+      );
+      return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+    };
+
+    for (const rawRoot of candidateRoots) {
+      if (!rawRoot) continue;
+      const rootsToCheck = [rawRoot, toCleanPath(rawRoot), toInternalPath(rawRoot)];
+      if (fs.existsSync(rawRoot)) {
+        try {
+          const realRoot = fs.realpathSync(rawRoot);
+          rootsToCheck.push(realRoot, toCleanPath(realRoot));
+        } catch {}
+      }
+      for (const r of rootsToCheck) {
+        if (isInsideRoot(realFile, r) || isInsideRoot(cleanFile, r)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function saveIconToSteamGrid(
+  allGridDirs: string[],
+  primaryGridDir: string,
+  appId: number,
+  iconSource: string
+): Promise<string | null> {
+  if (!iconSource || !iconSource.trim()) return null;
+  const trimmed = iconSource.trim();
+  const shortId = String(appId >>> 0);
+
+  let iconBuffer: Buffer | null = null;
+  let ext: 'png' | 'ico' | 'jpg' | 'webp' = 'png';
+
+  try {
+    if (trimmed.startsWith('exe:')) {
+      const rawExe = trimmed.slice(4).trim();
+      if (!rawExe) return null;
+      const extracted = extractExeIconBuffer(toInternalPath(rawExe));
+      if (!extracted) return null;
+      iconBuffer = extracted.buffer;
+      ext = extracted.ext;
+    } else if (trimmed.includes('/api/steam/exe-icon')) {
+      const urlObj = new URL(trimmed, 'http://localhost');
+      const rawExe = urlObj.searchParams.get('path');
+      if (!rawExe) return null;
+      const extracted = extractExeIconBuffer(toInternalPath(rawExe));
+      if (!extracted) return null;
+      iconBuffer = extracted.buffer;
+      ext = extracted.ext;
+    } else if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      const res = await axios.get(trimmed, { responseType: 'arraybuffer', timeout: 8000 });
+      if (res.status !== 200 || !res.data || res.data.length === 0) {
+        return null;
+      }
+      iconBuffer = Buffer.from(res.data);
+
+      const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+      const urlPath = trimmed.split('?')[0].toLowerCase();
+
+      if (
+        iconBuffer.length >= 8 &&
+        iconBuffer[0] === 0x89 &&
+        iconBuffer[1] === 0x50 &&
+        iconBuffer[2] === 0x4e &&
+        iconBuffer[3] === 0x47
+      ) {
+        ext = 'png';
+      } else if (
+        iconBuffer.length >= 4 &&
+        iconBuffer[0] === 0x00 &&
+        iconBuffer[1] === 0x00 &&
+        iconBuffer[2] === 0x01 &&
+        iconBuffer[3] === 0x00
+      ) {
+        ext = 'ico';
+      } else if (
+        iconBuffer.length >= 3 &&
+        iconBuffer[0] === 0xff &&
+        iconBuffer[1] === 0xd8 &&
+        iconBuffer[2] === 0xff
+      ) {
+        ext = 'jpg';
+      } else if (
+        iconBuffer.length >= 12 &&
+        iconBuffer.toString('ascii', 0, 4) === 'RIFF' &&
+        iconBuffer.toString('ascii', 8, 12) === 'WEBP'
+      ) {
+        ext = 'webp';
+      } else if (contentType.includes('icon')) {
+        ext = 'ico';
+      } else if (contentType.includes('jpeg') || contentType.includes('jpg')) {
+        ext = 'jpg';
+      } else if (contentType.includes('webp')) {
+        ext = 'webp';
+      } else if (contentType.includes('png')) {
+        ext = 'png';
+      } else if (urlPath.endsWith('.ico')) {
+        ext = 'ico';
+      } else if (urlPath.endsWith('.jpg') || urlPath.endsWith('.jpeg')) {
+        ext = 'jpg';
+      } else if (urlPath.endsWith('.webp')) {
+        ext = 'webp';
+      } else {
+        ext = 'png';
+      }
+    } else {
+      return null;
+    }
+
+    if (!iconBuffer || iconBuffer.length === 0) {
+      return null;
+    }
+
+    const dirs = allGridDirs.length > 0 ? allGridDirs : [primaryGridDir];
+    const filename = `${shortId}_icon.${ext}`;
+
+    for (const dir of dirs) {
+      const userDirRef = path.dirname(path.dirname(dir));
+      ensureSteamDirSync(dir, fs.existsSync(userDirRef) ? userDirRef : dir);
+      // Remove stale icon files of different extensions so findLocalGridArtworkFile finds the updated one
+      for (const oldExt of ['.png', '.ico', '.jpg', '.jpeg', '.webp']) {
+        if (oldExt !== `.${ext}`) {
+          const stalePath = path.join(dir, `${shortId}_icon${oldExt}`);
+          try {
+            if (fs.existsSync(stalePath)) fs.unlinkSync(stalePath);
+          } catch {}
+        }
+      }
+      writeSteamFileSync(path.join(dir, filename), iconBuffer, fs.existsSync(userDirRef) ? userDirRef : dir);
+    }
+
+    return toCleanPath(path.join(primaryGridDir, filename));
+  } catch (err: any) {
+    console.warn(`[SteamGrid] Failed to save icon from ${iconSource}:`, err.message);
+    return null;
+  }
+}
+
+function updateShortcutIconInVdf(allUserDirs: SteamUserConfigDir[], appId: number, iconPath: string): void {
+  const targetAppId = appId >>> 0;
+  for (const steamPaths of allUserDirs) {
+    if (!fs.existsSync(steamPaths.shortcutsFile)) continue;
+    try {
+      const buf = fs.readFileSync(steamPaths.shortcutsFile);
+      const parsed = parseBinaryVdf(buf);
+      if (!parsed.shortcuts) continue;
+      let modified = false;
+      for (const [k, v] of Object.entries(parsed.shortcuts)) {
+        const entry = v as SteamShortcut;
+        if (!entry || entry.appid === undefined || entry.appid === null) continue;
+        if ((Number(entry.appid) >>> 0) === targetAppId) {
+          parsed.shortcuts[k] = { ...entry, icon: iconPath };
+          modified = true;
+        }
+      }
+      if (modified) {
+        writeSteamFileSync(steamPaths.shortcutsFile, serializeBinaryVdf(parsed), steamPaths.userDir);
+      }
+    } catch (err: any) {
+      console.warn(`[Steam] Failed to update shortcut icon for user ${steamPaths.userId}:`, err.message);
+    }
+  }
+}
+
 async function saveArtworkToSteamGrid(
   gridDirs: string | string[],
   appId: number,
@@ -1843,7 +2362,7 @@ export interface ArtworkCandidate {
   id: string;
   url: string;
   thumb: string;
-  source: 'steam' | 'steamgriddb';
+  source: 'steam' | 'steamgriddb' | 'exe';
   author?: string;
   width?: number;
   height?: number;
@@ -1855,11 +2374,13 @@ export interface ArtworkCandidatesResponse {
   banners: ArtworkCandidate[];
   heroes: ArtworkCandidate[];
   logos: ArtworkCandidate[];
+  icons: ArtworkCandidate[];
 }
 
 export async function getArtworkCandidates(
   name: string,
-  providedAppId?: number | null
+  providedAppId?: number | null,
+  exePath?: string | null
 ): Promise<ArtworkCandidatesResponse> {
   const result: ArtworkCandidatesResponse = {
     resolvedSteamAppId: null,
@@ -1867,7 +2388,20 @@ export async function getArtworkCandidates(
     banners: [],
     heroes: [],
     logos: [],
+    icons: [],
   };
+
+  if (exePath && exePath.trim()) {
+    const cleanExe = toCleanPath(exePath.replace(/^["']+|["']+$/g, '').trim());
+    if (cleanExe && extractExeIconBuffer(toInternalPath(cleanExe))) {
+      result.icons.unshift({
+        id: 'exe_icon',
+        url: 'exe:' + cleanExe,
+        thumb: '/api/steam/exe-icon?path=' + encodeURIComponent(cleanExe),
+        source: 'exe',
+      });
+    }
+  }
 
   const candidateSteamAppIds: number[] = [];
   if (providedAppId) {
@@ -1947,7 +2481,7 @@ export async function getArtworkCandidates(
 
   // 2. If SteamGridDB API key is configured, search and append community artworks
   const sgdbKey = getSteamGridDbKey();
-  if (sgdbKey) {
+  if (sgdbKey && name && name.trim().length > 0) {
     try {
       const cleanTerm = name.replace(/\s*\([^)]*\)/g, '').replace(/[:\-_\.]/g, ' ').trim();
       const searchRes = await axios.get(
@@ -1960,11 +2494,12 @@ export async function getArtworkCandidates(
         const gameId = game.id;
         const headers = { Authorization: `Bearer ${sgdbKey}` };
 
-        const [gridsRes, bannersRes, heroesRes, logosRes] = await Promise.allSettled([
+        const [gridsRes, bannersRes, heroesRes, logosRes, iconsRes] = await Promise.allSettled([
           axios.get(`https://www.steamgriddb.com/api/v2/grids/game/${gameId}?dimensions=600x900`, { headers, timeout: 5000 }),
           axios.get(`https://www.steamgriddb.com/api/v2/grids/game/${gameId}?dimensions=460x215,920x430`, { headers, timeout: 5000 }),
           axios.get(`https://www.steamgriddb.com/api/v2/heroes/game/${gameId}`, { headers, timeout: 5000 }),
           axios.get(`https://www.steamgriddb.com/api/v2/logos/game/${gameId}`, { headers, timeout: 5000 }),
+          axios.get(`https://www.steamgriddb.com/api/v2/icons/game/${gameId}`, { headers, timeout: 5000 }),
         ]);
 
         if (gridsRes.status === 'fulfilled') {
@@ -2020,6 +2555,20 @@ export async function getArtworkCandidates(
             });
           }
         }
+
+        if (iconsRes.status === 'fulfilled') {
+          for (const ic of (iconsRes.value.data?.data || []).slice(0, 8)) {
+            result.icons.push({
+              id: `sgdb_icon_${ic.id}`,
+              url: ic.url,
+              thumb: ic.thumb || ic.url,
+              source: 'steamgriddb',
+              author: ic.author?.name,
+              width: ic.width,
+              height: ic.height,
+            });
+          }
+        }
       }
     } catch (err: any) {
       console.warn('[SteamGridDB] Failed to fetch candidates:', err.message);
@@ -2043,6 +2592,7 @@ async function autoCreateShortcut(params: {
     banner?: string;
     hero?: string;
     logo?: string;
+    icon?: string;
   };
 }) {
   const allUserDirs = findAllSteamUserConfigDirs();
@@ -2095,6 +2645,7 @@ async function autoCreateShortcut(params: {
   };
 
   // 2. Write shortcut to EVERY discovered Steam user directory
+  let hasExistingIcon = false;
   for (const steamPaths of allUserDirs) {
     try {
       ensureSteamDirSync(steamPaths.configDir, steamPaths.userDir);
@@ -2132,8 +2683,19 @@ async function autoCreateShortcut(params: {
         }
       }
 
+      const existingEntry = existingKey ? (parsed.shortcuts[existingKey] as SteamShortcut | undefined) : undefined;
+      const existingIcon = existingEntry?.icon ? String(existingEntry.icon).trim() : '';
+      const preservedIcon =
+        params.customArtwork?.icon === '' ? '' : existingIcon;
+      if (preservedIcon) {
+        hasExistingIcon = true;
+      }
+
       const targetKey = existingKey || String(Object.keys(parsed.shortcuts).length);
-      parsed.shortcuts[targetKey] = newShortcut;
+      parsed.shortcuts[targetKey] = {
+        ...newShortcut,
+        icon: preservedIcon,
+      };
       writeSteamFileSync(steamPaths.shortcutsFile, serializeBinaryVdf(parsed), steamPaths.userDir);
     } catch (err: any) {
       console.warn(`[Steam] Failed to write shortcuts.vdf for user ${steamPaths.userId}:`, err.message);
@@ -2144,13 +2706,17 @@ async function autoCreateShortcut(params: {
   applyCompatToolMapping(appId, compatTool);
 
   // 4. Download and install artwork to all user grid directories if requested
+  const primaryUserDir = findSteamUserConfigDir();
+  const primaryGridDir = primaryUserDir?.gridDir || allUserDirs[0].gridDir;
   const allGridDirs = allUserDirs.map((u) => u.gridDir);
   const artworkStatus = {
     poster: false,
     banner: false,
     hero: false,
     logo: false,
+    icon: false,
   };
+  let savedIconCleanPath: string | null = null;
 
   if (params.installArtwork !== false) {
     // 4.1 First priority: Apply user-selected custom artwork if provided
@@ -2173,6 +2739,13 @@ async function autoCreateShortcut(params: {
       if (params.customArtwork.logo) {
         if (await saveArtworkToSteamGrid(allGridDirs, appId, 'logo', params.customArtwork.logo)) {
           artworkStatus.logo = true;
+        }
+      }
+      if (params.customArtwork.icon) {
+        const saved = await saveIconToSteamGrid(allGridDirs, primaryGridDir, appId, params.customArtwork.icon);
+        if (saved) {
+          artworkStatus.icon = true;
+          savedIconCleanPath = saved;
         }
       }
     }
@@ -2250,10 +2823,11 @@ async function autoCreateShortcut(params: {
     }
 
     // Try SteamGridDB if API key is present and any artwork is still missing
+    const needAutoIcon = !artworkStatus.icon && !hasExistingIcon && params.customArtwork?.icon !== '';
     const sgdbKey = getSteamGridDbKey();
     if (
       sgdbKey &&
-      (!artworkStatus.poster || !artworkStatus.banner || !artworkStatus.hero || !artworkStatus.logo)
+      (!artworkStatus.poster || !artworkStatus.banner || !artworkStatus.hero || !artworkStatus.logo || needAutoIcon)
     ) {
       try {
         const cleanQuery = params.appName.replace(/\s*\([^)]*\)/g, '').trim();
@@ -2321,8 +2895,38 @@ async function autoCreateShortcut(params: {
               }
             } catch {}
           }
+
+          if (needAutoIcon) {
+            try {
+              const iconsRes = await axios.get(`https://www.steamgriddb.com/api/v2/icons/game/${gameId}`, {
+                headers,
+                timeout: 5000,
+              });
+              const imgUrl = iconsRes.data?.data?.[0]?.url;
+              if (imgUrl) {
+                const saved = await saveIconToSteamGrid(allGridDirs, primaryGridDir, appId, imgUrl);
+                if (saved) {
+                  artworkStatus.icon = true;
+                  savedIconCleanPath = saved;
+                }
+              }
+            } catch {}
+          }
         }
       } catch {}
+    }
+
+    // Fallback: extract icon from the game's .exe if still no icon
+    if (!artworkStatus.icon && !hasExistingIcon && params.customArtwork?.icon !== '' && cleanExe) {
+      const savedExeIcon = await saveIconToSteamGrid(allGridDirs, primaryGridDir, appId, `exe:${cleanExe}`);
+      if (savedExeIcon) {
+        artworkStatus.icon = true;
+        savedIconCleanPath = savedExeIcon;
+      }
+    }
+
+    if (savedIconCleanPath) {
+      updateShortcutIconInVdf(allUserDirs, appId, savedIconCleanPath);
     }
   }
 
@@ -3391,11 +3995,39 @@ async function runProtonInstallJob(job: ProtonInstallJob): Promise<void> {
 
 export async function steamRoutes(fastify: FastifyInstance) {
   fastify.addHook('preHandler', async (request, reply) => {
-    // Allow unauthenticated image loading for <img> tags displaying local Steam grid covers
-    if (request.url.startsWith('/api/steam/grid-image/') || request.routeOptions?.url === '/grid-image/:appId') {
+    // Allow unauthenticated image loading for <img> tags displaying local Steam grid covers and .exe icons
+    if (
+      request.url.startsWith('/api/steam/grid-image/') ||
+      request.routeOptions?.url === '/grid-image/:appId' ||
+      request.url === '/api/steam/exe-icon' ||
+      request.url.startsWith('/api/steam/exe-icon?') ||
+      request.routeOptions?.url === '/exe-icon'
+    ) {
       return;
     }
     return authenticate(request, reply);
+  });
+
+  // Extract and serve embedded icon from a game's .exe file
+  fastify.get('/exe-icon', async (request, reply) => {
+    const { path: exePath } = request.query as { path?: string };
+    if (!exePath || !exePath.trim()) {
+      return reply.status(400).send({ error: 'path parameter is required' });
+    }
+
+    const internalPath = toInternalPath(exePath.replace(/^["']+|["']+$/g, '').trim());
+    if (!isAllowedGameExePath(internalPath)) {
+      return reply.status(403).send({ error: 'Forbidden: invalid or unauthorized executable path' });
+    }
+
+    const extracted = extractExeIconBuffer(internalPath);
+    if (!extracted) {
+      return reply.status(404).send({ error: 'Executable icon not found' });
+    }
+
+    reply.header('Content-Type', extracted.mime);
+    reply.header('Cache-Control', 'public, max-age=3600');
+    return reply.send(extracted.buffer);
   });
 
   // Serve local Steam grid artwork saved in userdata/<userId>/config/grid/
@@ -3407,7 +4039,7 @@ export async function steamRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({ error: 'Invalid appId' });
     }
 
-    const allowedTypes: GridArtworkType[] = ['banner', 'hero', 'poster', 'logo'];
+    const allowedTypes: GridArtworkType[] = ['banner', 'hero', 'poster', 'logo', 'icon'];
     const preferredType = type && allowedTypes.includes(type as GridArtworkType) ? (type as GridArtworkType) : undefined;
 
     const numId = Number(appId) >>> 0;
@@ -3419,10 +4051,14 @@ export async function steamRoutes(fastify: FastifyInstance) {
     try {
       const buf = fs.readFileSync(found.filePath);
       let contentType = 'image/png';
-      if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) {
+        contentType = 'image/x-icon';
+      } else if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
         contentType = 'image/jpeg';
       } else if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
         contentType = 'image/webp';
+      } else if (found.filePath.endsWith('.ico')) {
+        contentType = 'image/x-icon';
       } else if (found.filePath.endsWith('.jpg') || found.filePath.endsWith('.jpeg')) {
         contentType = 'image/jpeg';
       }
@@ -3681,23 +4317,23 @@ export async function steamRoutes(fastify: FastifyInstance) {
     }
   });
 
-  // Get artwork candidates (posters, banners, heroes, logos) from Steam CDN & SteamGridDB
+  // Get artwork candidates (posters, banners, heroes, logos, icons) from Steam CDN, SteamGridDB & .exe
   fastify.get('/artwork-candidates', async (request, reply) => {
-    const { name, appId } = request.query as { name?: string; appId?: string };
-    if (!name && !appId) {
-      return reply.status(400).send({ error: 'name or appId parameter is required' });
+    const { name, appId, exe } = request.query as { name?: string; appId?: string; exe?: string };
+    if (!name && !appId && !exe) {
+      return reply.status(400).send({ error: 'name, appId or exe parameter is required' });
     }
 
     const numAppId = appId ? parseInt(appId, 10) : null;
     try {
-      const candidates = await getArtworkCandidates(name || '', numAppId);
+      const candidates = await getArtworkCandidates(name || '', numAppId, exe);
       return candidates;
     } catch (err: any) {
       return reply.status(500).send({ error: `Failed to fetch artwork candidates: ${err.message}` });
     }
   });
 
-  // 1-Click Auto Add Shortcut With Artwork (Posters, Banners, Heroes, Logos)
+  // 1-Click Auto Add Shortcut With Artwork (Posters, Banners, Heroes, Logos, Icons)
   fastify.post('/shortcuts/auto-create', async (request, reply) => {
     const {
       appName,
@@ -3723,6 +4359,7 @@ export async function steamRoutes(fastify: FastifyInstance) {
         banner?: string;
         hero?: string;
         logo?: string;
+        icon?: string;
       };
     };
 
@@ -3770,12 +4407,14 @@ export async function steamRoutes(fastify: FastifyInstance) {
       startDir,
       launchOptions,
       compatTool,
+      icon,
     } = (request.body || {}) as {
       appName?: string;
       exe?: string;
       startDir?: string;
       launchOptions?: string;
       compatTool?: string;
+      icon?: string;
     };
 
     const parsedAppId = Number(appId);
@@ -3791,6 +4430,20 @@ export async function steamRoutes(fastify: FastifyInstance) {
 
     const primary = findSteamUserConfigDir();
     const normalizedCompatTool = compatTool !== undefined ? normalizeCompatTool(compatTool) : undefined;
+
+    let resolvedIconPath: string | undefined;
+    if (icon !== undefined) {
+      if (icon === '') {
+        resolvedIconPath = '';
+      } else if (icon.trim()) {
+        const primaryGridDir = primary?.gridDir || allUserDirs[0].gridDir;
+        const allGridDirs = allUserDirs.map((u) => u.gridDir);
+        const saved = await saveIconToSteamGrid(allGridDirs, primaryGridDir, numAppId, icon.trim());
+        if (saved) {
+          resolvedIconPath = saved;
+        }
+      }
+    }
 
     let updatedAny = false;
     let updatedEntry: SteamShortcut | null = null;
@@ -3828,6 +4481,9 @@ export async function steamRoutes(fastify: FastifyInstance) {
             }
             if (normalizedCompatTool !== undefined) {
               nextEntry.compat_tool = normalizedCompatTool;
+            }
+            if (resolvedIconPath !== undefined) {
+              nextEntry.icon = resolvedIconPath;
             }
 
             parsed.shortcuts[k] = nextEntry;
@@ -4341,7 +4997,7 @@ export async function steamRoutes(fastify: FastifyInstance) {
     }
   });
 
-  // SteamGridDB: Get artworks (grids, heroes, logos)
+  // SteamGridDB: Get artworks (grids, heroes, logos, icons)
   fastify.get('/grid/assets/:gameId', async (request, reply) => {
     const { gameId } = request.params as { gameId: string };
     const apiKey = getSteamGridDbKey();
@@ -4355,20 +5011,23 @@ export async function steamRoutes(fastify: FastifyInstance) {
     try {
       const headers = { Authorization: `Bearer ${apiKey}` };
 
-      const [gridsRes, heroesRes, logosRes] = await Promise.allSettled([
+      const [gridsRes, heroesRes, logosRes, iconsRes] = await Promise.allSettled([
         axios.get(`https://www.steamgriddb.com/api/v2/grids/game/${gameId}?dimensions=600x900,460x215,920x430`, { headers, timeout: 6000 }),
         axios.get(`https://www.steamgriddb.com/api/v2/heroes/game/${gameId}`, { headers, timeout: 6000 }),
         axios.get(`https://www.steamgriddb.com/api/v2/logos/game/${gameId}`, { headers, timeout: 6000 }),
+        axios.get(`https://www.steamgriddb.com/api/v2/icons/game/${gameId}`, { headers, timeout: 6000 }),
       ]);
 
       const grids = gridsRes.status === 'fulfilled' ? gridsRes.value.data.data || [] : [];
       const heroes = heroesRes.status === 'fulfilled' ? heroesRes.value.data.data || [] : [];
       const logos = logosRes.status === 'fulfilled' ? logosRes.value.data.data || [] : [];
+      const icons = iconsRes.status === 'fulfilled' ? iconsRes.value.data.data || [] : [];
 
       return {
         grids: grids.map((g: any) => ({ id: g.id, url: g.url, thumb: g.thumb, width: g.width, height: g.height })),
         heroes: heroes.map((h: any) => ({ id: h.id, url: h.url, thumb: h.thumb, width: h.width, height: h.height })),
         logos: logos.map((l: any) => ({ id: l.id, url: l.url, thumb: l.thumb, width: l.width, height: l.height })),
+        icons: icons.map((ic: any) => ({ id: ic.id, url: ic.url, thumb: ic.thumb, width: ic.width, height: ic.height })),
       };
     } catch (err: any) {
       return reply.status(502).send({ error: 'Failed to fetch assets from SteamGridDB', details: err.message });
@@ -4379,7 +5038,7 @@ export async function steamRoutes(fastify: FastifyInstance) {
   fastify.post('/grid/download', async (request, reply) => {
     const { appId, assetType, imageUrl } = request.body as {
       appId?: number | string;
-      assetType?: 'poster' | 'banner' | 'hero' | 'logo';
+      assetType?: 'poster' | 'banner' | 'hero' | 'logo' | 'icon';
       imageUrl?: string;
     };
 
@@ -4393,6 +5052,28 @@ export async function steamRoutes(fastify: FastifyInstance) {
     }
 
     ensureSteamDirSync(steamPaths.gridDir, steamPaths.userDir);
+
+    if (assetType === 'icon') {
+      const parsedAppId = Number(appId);
+      if (!Number.isFinite(parsedAppId)) {
+        return reply.status(400).send({ error: 'Invalid appId' });
+      }
+      const numAppId = parsedAppId >>> 0;
+      const allUserDirs = findAllSteamUserConfigDirs();
+      const allGridDirs = allUserDirs.length > 0 ? allUserDirs.map((u) => u.gridDir) : [steamPaths.gridDir];
+      const savedCleanPath = await saveIconToSteamGrid(allGridDirs, steamPaths.gridDir, numAppId, imageUrl);
+      if (!savedCleanPath) {
+        return reply.status(500).send({ error: 'Failed to download or extract icon' });
+      }
+      if (allUserDirs.length > 0) {
+        updateShortcutIconInVdf(allUserDirs, numAppId, savedCleanPath);
+      }
+      return {
+        message: 'Icon saved to Steam grid directory',
+        filename: path.basename(savedCleanPath),
+        destPath: savedCleanPath,
+      };
+    }
 
     // Determine target filename based on Valve's grid convention:
     // poster (600x900): <appId>p.png

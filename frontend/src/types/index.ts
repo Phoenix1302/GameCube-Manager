@@ -194,6 +194,7 @@ export interface SteamShortcut {
   StartDir: string;
   LaunchOptions?: string;
   compat_tool?: string;
+  icon?: string;
   tags?: Record<string, string>;
 }
 
