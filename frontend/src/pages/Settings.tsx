@@ -64,6 +64,8 @@ export const Settings: React.FC = () => {
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [showQbPass, setShowQbPass] = useState(false);
   const [showRuPass, setShowRuPass] = useState(false);
+  const [showSgdbKey, setShowSgdbKey] = useState(false);
+  const [hasGlobalSgdbKey, setHasGlobalSgdbKey] = useState(false);
 
   // Cache stats & cleaning states
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
@@ -151,6 +153,9 @@ export const Settings: React.FC = () => {
       if (res.data.settings) {
         setSettings((prev) => ({ ...prev, ...res.data.settings }));
       }
+      if (typeof res.data.steamgriddbHasGlobalKey === 'boolean') {
+        setHasGlobalSgdbKey(res.data.steamgriddbHasGlobalKey);
+      }
     } catch (err) {
       console.error('Failed to load settings', err);
     } finally {
@@ -166,7 +171,10 @@ export const Settings: React.FC = () => {
     e.preventDefault();
     try {
       setSaving(true);
-      await api.post('/settings', settings);
+      const res = await api.post('/settings', settings);
+      if (typeof res.data?.steamgriddbHasGlobalKey === 'boolean') {
+        setHasGlobalSgdbKey(res.data.steamgriddbHasGlobalKey);
+      }
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3000);
     } catch (err: any) {
@@ -202,7 +210,7 @@ export const Settings: React.FC = () => {
     setGridResult(null);
     try {
       const res = await api.post('/settings/test-steamgriddb', {
-        apiKey: settings.steamgriddb_api_key,
+        apiKey: settings.steamgriddb_api_key?.trim() || undefined,
       });
       setGridResult({ success: true, message: res.data.message || 'API ключ подтвержден!' });
     } catch (err: any) {
@@ -257,7 +265,7 @@ export const Settings: React.FC = () => {
             <span className="text-sm text-slate-400">
               {isAdmin
                 ? 'Конфигурация интеграций с qBittorrent, SteamGridDB API и путей к библиотеке Steam.'
-                : 'Персональная настройка сессии RuTracker и способов добавления раздач в торрент-клиент.'}
+                : 'Персональная настройка сессии RuTracker, SteamGridDB API и способов добавления раздач в торрент-клиент.'}
             </span>
           </div>
         </div>
@@ -350,65 +358,124 @@ export const Settings: React.FC = () => {
           </div>
         )}
 
-        {/* SteamGridDB Section - Admin only */}
-        {isAdmin && (
-          <div className="p-5 sm:p-6 rounded-2xl bg-steam-card border border-steam-border/80 shadow-xl space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <ImageIcon className="w-5 h-5 text-steam-accent" />
-                <h3 className="text-base font-bold text-white">SteamGridDB API</h3>
+        {/* SteamGridDB Section - Accessible to both Admin (global fallback) and Users (personal override) */}
+        <div className="p-5 sm:p-6 rounded-2xl bg-steam-card border border-steam-border/80 shadow-xl space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <ImageIcon className="w-5 h-5 text-steam-accent flex-shrink-0" />
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2 flex-wrap">
+                  <span>SteamGridDB API</span>
+                  {!isAdmin && (
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                      Личные настройки
+                    </span>
+                  )}
+                </h3>
+                {!isAdmin && (
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Поиск постеров, баннеров, Hero-фонов, логотипов и значков для ваших игр
+                  </p>
+                )}
               </div>
-              <button
-                type="button"
-                onClick={testSteamGridDb}
-                disabled={testingGrid}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-xs font-semibold text-slate-200 border border-steam-border transition-colors cursor-pointer self-start sm:self-auto"
+            </div>
+            <button
+              type="button"
+              onClick={testSteamGridDb}
+              disabled={testingGrid}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-xs font-semibold text-slate-200 border border-steam-border transition-colors cursor-pointer self-start sm:self-auto"
+            >
+              {testingGrid ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+              <span>Проверить ключ</span>
+            </button>
+          </div>
+
+          {gridResult && (
+            <div
+              className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                gridResult.success
+                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                  : 'bg-red-500/15 border-red-500/30 text-red-300'
+              }`}
+            >
+              {gridResult.success ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+              )}
+              <span>{gridResult.message}</span>
+            </div>
+          )}
+
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+              <label className="text-xs font-semibold text-slate-300">
+                {isAdmin ? 'API Key SteamGridDB' : 'Личный API Key SteamGridDB'}
+              </label>
+              <a
+                href="https://www.steamgriddb.com/profile/preferences/api"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] text-steam-accent hover:underline flex items-center gap-1"
               >
-                {testingGrid ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
-                <span>Проверить ключ</span>
-              </button>
+                <span>Получить бесплатный ключ</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
             </div>
 
-            {gridResult && (
-              <div
-                className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
-                  gridResult.success
-                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                    : 'bg-red-500/15 border-red-500/30 text-red-300'
-                }`}
-              >
-                {gridResult.success ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
-                )}
-                <span>{gridResult.message}</span>
-              </div>
-            )}
-
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-semibold text-slate-300">API Key SteamGridDB</label>
-                <a
-                  href="https://www.steamgriddb.com/profile/preferences/api"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-[11px] text-steam-accent hover:underline flex items-center gap-1"
-                >
-                  <span>Получить бесплатный ключ</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </div>
+            <div className="relative flex items-center">
               <input
-                type="password"
+                type={showSgdbKey ? 'text' : 'password'}
                 value={settings.steamgriddb_api_key || ''}
                 onChange={(e) => handleChange('steamgriddb_api_key', e.target.value)}
-                placeholder="Вставьте ваш токен SteamGridDB (например: 9a7b...)"
-                className="w-full bg-steam-nav text-slate-100 font-mono text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                placeholder={
+                  !isAdmin && hasGlobalSgdbKey
+                    ? 'Используется системный ключ администратора (можно ввести свой)'
+                    : 'Вставьте ваш токен SteamGridDB (например: 9a7b...)'
+                }
+                className="w-full bg-steam-nav text-slate-100 font-mono text-sm rounded-xl pl-4 pr-24 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
               />
+              <div className="absolute right-2 flex items-center gap-1">
+                {!isAdmin && settings.steamgriddb_api_key && (
+                  <button
+                    type="button"
+                    onClick={() => handleChange('steamgriddb_api_key', '')}
+                    className="px-2 py-1 rounded-md text-[11px] font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                    title="Очистить личный ключ и вернуться к системному"
+                  >
+                    Сбросить
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowSgdbKey((prev) => !prev)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                  title={showSgdbKey ? 'Скрыть ключ' : 'Показать ключ'}
+                >
+                  {showSgdbKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
+
+            {!isAdmin && (
+              <p className="text-[11px] mt-2 text-slate-400">
+                {settings.steamgriddb_api_key?.trim() ? (
+                  <span className="text-emerald-400">
+                    Используется ваш персональный ключ SteamGridDB (приоритет над общим ключом).
+                  </span>
+                ) : hasGlobalSgdbKey ? (
+                  <span className="text-steam-cyan">
+                    Сейчас активен общий системный ключ администратора. Вы можете указать свой токен, чтобы переопределить его.
+                  </span>
+                ) : (
+                  <span className="text-amber-300/90">
+                    Общий системный ключ администратора не задан — укажите свой бесплатный токен SteamGridDB для работы поиска обложек и иконок.
+                  </span>
+                )}
+              </p>
+            )}
           </div>
-        )}
+        </div>
 
         {/* RuTracker Integration - Accessible to both Admin and Users */}
         <div className="p-6 rounded-2xl bg-steam-card border border-steam-border/80 shadow-xl space-y-5">

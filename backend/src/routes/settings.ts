@@ -1,6 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import axios from 'axios';
 import { settingsQueries } from '../db/index.js';
+import { config } from '../config.js';
 import { authenticate, getAuthUser } from '../middleware/auth.js';
 import {
   getFullCacheStats,
@@ -8,6 +9,24 @@ import {
   cleanEntireCache,
 } from '../services/imageCache.js';
 import { isDesktopUserAgent } from '../services/rutracker.js';
+
+function buildUserSettingsPayload(userId: number) {
+  const userSettings = settingsQueries.getUserSettings(userId);
+  const personalSgdbKey = settingsQueries.get(`user:${userId}:steamgriddb_api_key`, '').trim();
+  const globalSgdbKey = settingsQueries.get('steamgriddb_api_key', config.steamGridDbApiKey).trim();
+
+  return {
+    settings: {
+      rutracker_url: userSettings.rutracker_url || settingsQueries.get('rutracker_url', 'https://rutracker.org'),
+      rutracker_cookie: userSettings.rutracker_cookie || settingsQueries.get('rutracker_cookie', ''),
+      rutracker_download_mode: userSettings.rutracker_download_mode || settingsQueries.get('rutracker_download_mode', 'magnet'),
+      rutracker_user_agent: userSettings.rutracker_user_agent || settingsQueries.get('rutracker_user_agent', ''),
+      steamgriddb_api_key: personalSgdbKey,
+      qbittorrent_url: 'http://127.0.0.1:8085',
+    },
+    steamgriddbHasGlobalKey: globalSgdbKey.length > 0,
+  };
+}
 
 export async function settingsRoutes(fastify: FastifyInstance) {
   fastify.addHook('preHandler', authenticate);
@@ -25,17 +44,8 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       };
     }
 
-    // Regular users: return public & per-user settings (with fallback to global defaults)
-    const userSettings = settingsQueries.getUserSettings(user.id);
-    return {
-      settings: {
-        rutracker_url: userSettings.rutracker_url || settingsQueries.get('rutracker_url', 'https://rutracker.org'),
-        rutracker_cookie: userSettings.rutracker_cookie || settingsQueries.get('rutracker_cookie', ''),
-        rutracker_download_mode: userSettings.rutracker_download_mode || settingsQueries.get('rutracker_download_mode', 'magnet'),
-        rutracker_user_agent: userSettings.rutracker_user_agent || settingsQueries.get('rutracker_user_agent', ''),
-        qbittorrent_url: 'http://127.0.0.1:8085',
-      },
-    };
+    // Regular users: return personal settings + global SteamGridDB availability flag without leaking admin secrets
+    return buildUserSettingsPayload(user.id);
   });
 
   // Get full cache statistics (images on disk, SQLite database, limits) - Admin only
@@ -103,17 +113,25 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       };
     }
 
-    // Regular user can only save their own rutracker & download preferences
-    const allowedKeys = ['rutracker_cookie', 'rutracker_download_mode', 'rutracker_url', 'rutracker_user_agent'];
+    // Regular user can only save their own rutracker, download preferences, and personal SteamGridDB API key
+    const allowedKeys = [
+      'rutracker_cookie',
+      'rutracker_download_mode',
+      'rutracker_url',
+      'rutracker_user_agent',
+      'steamgriddb_api_key',
+    ];
     for (const [key, value] of Object.entries(body)) {
       if (allowedKeys.includes(key) && typeof value === 'string') {
         settingsQueries.setUserSetting(user.id, key, value.trim());
       }
     }
 
+    const userPayload = buildUserSettingsPayload(user.id);
     return {
       message: 'Личные настройки успешно сохранены',
-      settings: settingsQueries.getUserSettings(user.id),
+      settings: userPayload.settings,
+      steamgriddbHasGlobalKey: userPayload.steamgriddbHasGlobalKey,
     };
   });
 
@@ -167,8 +185,12 @@ export async function settingsRoutes(fastify: FastifyInstance) {
 
   // Test SteamGridDB API Key
   fastify.post('/test-steamgriddb', async (request, reply) => {
+    const user = getAuthUser(request);
     const { apiKey } = request.body as { apiKey?: string };
-    const key = apiKey || settingsQueries.get('steamgriddb_api_key');
+    const providedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    const key =
+      providedKey ||
+      settingsQueries.getUserSetting(user.id, 'steamgriddb_api_key', config.steamGridDbApiKey).trim();
 
     if (!key) {
       return reply.status(400).send({ success: false, error: 'API Key is empty' });

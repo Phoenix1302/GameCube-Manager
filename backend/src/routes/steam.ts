@@ -7,7 +7,7 @@ import axios from 'axios';
 import { pipeline } from 'stream/promises';
 import { settingsQueries } from '../db/index.js';
 import { config } from '../config.js';
-import { authenticate } from '../middleware/auth.js';
+import { authenticate, getAuthUser } from '../middleware/auth.js';
 import {
   parseBinaryVdf,
   serializeBinaryVdf,
@@ -55,8 +55,11 @@ function getSteamUserdataDir(): string {
   return configured;
 }
 
-function getSteamGridDbKey(): string {
-  return settingsQueries.get('steamgriddb_api_key', config.steamGridDbApiKey);
+function getSteamGridDbKey(userId?: number): string {
+  if (userId) {
+    return settingsQueries.getUserSetting(userId, 'steamgriddb_api_key', config.steamGridDbApiKey).trim();
+  }
+  return settingsQueries.get('steamgriddb_api_key', config.steamGridDbApiKey).trim();
 }
 
 export function toCleanPath(p: string): string {
@@ -2380,7 +2383,8 @@ export interface ArtworkCandidatesResponse {
 export async function getArtworkCandidates(
   name: string,
   providedAppId?: number | null,
-  exePath?: string | null
+  exePath?: string | null,
+  userId?: number
 ): Promise<ArtworkCandidatesResponse> {
   const result: ArtworkCandidatesResponse = {
     resolvedSteamAppId: null,
@@ -2480,7 +2484,7 @@ export async function getArtworkCandidates(
   }
 
   // 2. If SteamGridDB API key is configured, search and append community artworks
-  const sgdbKey = getSteamGridDbKey();
+  const sgdbKey = getSteamGridDbKey(userId);
   if (sgdbKey && name && name.trim().length > 0) {
     try {
       const cleanTerm = name.replace(/\s*\([^)]*\)/g, '').replace(/[:\-_\.]/g, ' ').trim();
@@ -2587,6 +2591,7 @@ async function autoCreateShortcut(params: {
   launchOptions?: string;
   installArtwork?: boolean;
   resolvedSteamAppId?: number;
+  userId?: number;
   customArtwork?: {
     poster?: string;
     banner?: string;
@@ -2824,7 +2829,7 @@ async function autoCreateShortcut(params: {
 
     // Try SteamGridDB if API key is present and any artwork is still missing
     const needAutoIcon = !artworkStatus.icon && !hasExistingIcon && params.customArtwork?.icon !== '';
-    const sgdbKey = getSteamGridDbKey();
+    const sgdbKey = getSteamGridDbKey(params.userId);
     if (
       sgdbKey &&
       (!artworkStatus.poster || !artworkStatus.banner || !artworkStatus.hero || !artworkStatus.logo || needAutoIcon)
@@ -4325,8 +4330,9 @@ export async function steamRoutes(fastify: FastifyInstance) {
     }
 
     const numAppId = appId ? parseInt(appId, 10) : null;
+    const authUser = getAuthUser(request);
     try {
-      const candidates = await getArtworkCandidates(name || '', numAppId, exe);
+      const candidates = await getArtworkCandidates(name || '', numAppId, exe, authUser?.id);
       return candidates;
     } catch (err: any) {
       return reply.status(500).send({ error: `Failed to fetch artwork candidates: ${err.message}` });
@@ -4370,6 +4376,8 @@ export async function steamRoutes(fastify: FastifyInstance) {
     const resolvedAppName = appName || (gamePath ? path.basename(gamePath) : 'Unknown Game');
     const resolvedGamePath = gamePath || (exe ? path.dirname(exe) : '');
 
+    const authUser = getAuthUser(request);
+
     try {
       const result = await autoCreateShortcut({
         appName: resolvedAppName,
@@ -4380,6 +4388,7 @@ export async function steamRoutes(fastify: FastifyInstance) {
         launchOptions,
         installArtwork,
         resolvedSteamAppId,
+        userId: authUser?.id,
         customArtwork,
       });
 
@@ -4968,11 +4977,12 @@ export async function steamRoutes(fastify: FastifyInstance) {
   // SteamGridDB: Search games
   fastify.get('/grid/search', async (request, reply) => {
     const { q } = request.query as { q?: string };
-    const apiKey = getSteamGridDbKey();
+    const authUser = getAuthUser(request);
+    const apiKey = getSteamGridDbKey(authUser?.id);
 
     if (!apiKey) {
       return reply.status(400).send({
-        error: 'SteamGridDB API key is not configured. Please add it in Settings.',
+        error: 'Ключ SteamGridDB API не настроен. Укажите свой токен в «Настройки» или обратитесь к администратору.',
       });
     }
 
@@ -5000,11 +5010,12 @@ export async function steamRoutes(fastify: FastifyInstance) {
   // SteamGridDB: Get artworks (grids, heroes, logos, icons)
   fastify.get('/grid/assets/:gameId', async (request, reply) => {
     const { gameId } = request.params as { gameId: string };
-    const apiKey = getSteamGridDbKey();
+    const authUser = getAuthUser(request);
+    const apiKey = getSteamGridDbKey(authUser?.id);
 
     if (!apiKey) {
       return reply.status(400).send({
-        error: 'SteamGridDB API key is not configured.',
+        error: 'Ключ SteamGridDB API не настроен. Укажите свой токен в «Настройки».',
       });
     }
 
