@@ -71,7 +71,7 @@ async function startServer() {
   // Health check
   fastify.get('/api/health', async () => ({
     status: 'ok',
-    version: '1.2.2',
+    version: '1.2.3',
     commit: process.env.GIT_COMMIT || 'dev',
     buildTime: process.env.BUILD_DATE || 'dev',
     timestamp: new Date().toISOString(),

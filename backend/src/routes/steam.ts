@@ -519,6 +519,11 @@ function readAllParsedShortcuts(): ParsedShortcutEntry[] {
     ? [primary, ...allDirs.filter((d) => d.userId !== primary.userId)]
     : allDirs;
 
+  const compatMappings = readCompatToolMappings();
+  const defaultProton = normalizeCompatTool(
+    settingsQueries.get('default_proton_version', 'proton_experimental')
+  );
+
   for (const dir of orderedDirs) {
     if (!fs.existsSync(dir.shortcutsFile)) continue;
     try {
@@ -530,11 +535,15 @@ function readAllParsedShortcuts(): ParsedShortcutEntry[] {
         const cleanExe = toCleanPath(String(s.Exe || '').replace(/^["']+|["']+$/g, '').trim());
         const cleanStartDir = toCleanPath(String(s.StartDir || '').replace(/^["']+|["']+$/g, '').trim());
         const unsignedAppId = s.appid !== undefined && s.appid !== null ? (Number(s.appid) >>> 0) : null;
+        const mappedTool = unsignedAppId !== null ? compatMappings[String(unsignedAppId)] : undefined;
+        const resolvedCompatTool =
+          mappedTool || (s.compat_tool ? normalizeCompatTool(s.compat_tool) : '') || defaultProton;
         const dedupeKey = `${unsignedAppId ?? ''}_${cleanExe.toLowerCase()}`;
         if (!seenKeys.has(dedupeKey)) {
           seenKeys.add(dedupeKey);
           results.push({
             ...s,
+            compat_tool: resolvedCompatTool,
             cleanExe,
             cleanStartDir,
             unsignedAppId,
@@ -890,14 +899,537 @@ function findSteamUserConfigDir(): SteamUserConfigDir | null {
 }
 
 export function normalizeCompatTool(tool?: string): string {
-  if (!tool) return 'proton_experimental';
-  const lower = tool.toLowerCase().trim();
-  if (lower.includes('experimental')) return 'proton_experimental';
-  if (lower.includes('9.0') || lower.includes('proton-9') || lower === 'proton_9') return 'proton_9';
-  if (lower.includes('8.0') || lower.includes('proton-8') || lower === 'proton_8') return 'proton_8';
-  if (lower.includes('7.0') || lower.includes('proton-7') || lower === 'proton_7') return 'proton_7';
-  if (lower.includes('hotfix')) return 'proton_hotfix';
-  return tool;
+  if (!tool || !tool.trim()) return 'proton_experimental';
+  const trimmed = tool.trim();
+  const lower = trimmed.toLowerCase();
+
+  const exactOfficialMap: Record<string, string> = {
+    'proton_experimental': 'proton_experimental',
+    'proton - experimental': 'proton_experimental',
+    'proton experimental': 'proton_experimental',
+    'proton_hotfix': 'proton_hotfix',
+    'proton hotfix': 'proton_hotfix',
+    'proton - hotfix': 'proton_hotfix',
+    'proton_10': 'proton_10',
+    'proton 10': 'proton_10',
+    'proton 10.0': 'proton_10',
+    'proton - 10.0': 'proton_10',
+    'proton_9': 'proton_9',
+    'proton 9': 'proton_9',
+    'proton 9.0': 'proton_9',
+    'proton - 9.0': 'proton_9',
+    'proton_8': 'proton_8',
+    'proton 8': 'proton_8',
+    'proton 8.0': 'proton_8',
+    'proton - 8.0': 'proton_8',
+    'proton_7': 'proton_7',
+    'proton 7': 'proton_7',
+    'proton 7.0': 'proton_7',
+    'proton - 7.0': 'proton_7',
+  };
+
+  if (exactOfficialMap[lower]) {
+    return exactOfficialMap[lower];
+  }
+
+  // Keep third-party / custom compatibility tools untouched (GE-Proton, Proton-CachyOS, Wine-GE, Kron4ek, Proton-EM, etc.)
+  const isThirdParty = /(?:ge|cachy|wine|kron4ek|\bem\b|em-|_em|tkg|umu|ulwgl|steamtinker|luxtorpeda|boxtron|roberta)/i.test(lower);
+  if (isThirdParty) {
+    return trimmed;
+  }
+
+  if (/^proton[\s_-]+experimental\b/i.test(lower)) return 'proton_experimental';
+  if (/^proton[\s_-]+hotfix\b/i.test(lower)) return 'proton_hotfix';
+  if (/^proton[\s_-]+10(?:\.\d+)?(?:\s*\(.*\))?$/i.test(lower)) return 'proton_10';
+  if (/^proton[\s_-]+9(?:\.\d+)?(?:\s*\(.*\))?$/i.test(lower)) return 'proton_9';
+  if (/^proton[\s_-]+8(?:\.\d+)?(?:\s*\(.*\))?$/i.test(lower)) return 'proton_8';
+  if (/^proton[\s_-]+7(?:\.\d+)?(?:\s*\(.*\))?$/i.test(lower)) return 'proton_7';
+
+  return trimmed;
+}
+
+export interface ProtonVersionInfo {
+  id: string;
+  name: string;
+  source: 'custom' | 'official' | 'builtin';
+  path?: string;
+}
+
+function addUniqueExistingDir(rawDir: string, seenRealPaths: Set<string>, out: string[]): void {
+  if (!rawDir) return;
+  try {
+    if (!fs.existsSync(rawDir)) return;
+    const real = fs.realpathSync(rawDir);
+    const stat = fs.statSync(real);
+    if (!stat.isDirectory()) return;
+    const key = process.platform === 'win32' ? real.toLowerCase() : real;
+    if (!seenRealPaths.has(key)) {
+      seenRealPaths.add(key);
+      out.push(real);
+    }
+  } catch {}
+}
+
+/**
+ * Extracts the inner body of a named KeyValues VDF block ("<sectionName>" { ... }),
+ * handling quoted strings, escapes, comments, and nested braces.
+ */
+function extractVdfSectionBody(content: string, sectionName: string): string | null {
+  const targetLower = sectionName.toLowerCase();
+  const len = content.length;
+  let i = 0;
+
+  const skipWhitespaceAndComments = () => {
+    while (i < len) {
+      const ch = content[i];
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+        i++;
+      } else if (ch === '/' && content[i + 1] === '/') {
+        while (i < len && content[i] !== '\n') i++;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readQuoted = (): string => {
+    i++; // skip opening "
+    let val = '';
+    while (i < len) {
+      const ch = content[i];
+      if (ch === '\\' && i + 1 < len) {
+        val += content[i + 1];
+        i += 2;
+      } else if (ch === '"') {
+        i++;
+        break;
+      } else {
+        val += ch;
+        i++;
+      }
+    }
+    return val;
+  };
+
+  while (i < len) {
+    skipWhitespaceAndComments();
+    if (i >= len) break;
+
+    if (content[i] === '"') {
+      const key = readQuoted();
+      skipWhitespaceAndComments();
+      if (key.toLowerCase() === targetLower && content[i] === '{') {
+        i++; // skip opening {
+        const bodyStart = i;
+        let depth = 1;
+        while (i < len && depth > 0) {
+          const ch = content[i];
+          if (ch === '"') {
+            readQuoted();
+          } else if (ch === '/' && content[i + 1] === '/') {
+            while (i < len && content[i] !== '\n') i++;
+          } else if (ch === '{') {
+            depth++;
+            i++;
+          } else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              return content.slice(bodyStart, i);
+            }
+            i++;
+          } else {
+            i++;
+          }
+        }
+        return null;
+      }
+    } else {
+      i++;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Iterates top-level sub-blocks ("<key>" { ... }) inside a VDF section body.
+ */
+function parseVdfSubBlocks(sectionBody: string): Array<{ key: string; body: string }> {
+  const blocks: Array<{ key: string; body: string }> = [];
+  const len = sectionBody.length;
+  let i = 0;
+
+  const skipWhitespaceAndComments = () => {
+    while (i < len) {
+      const ch = sectionBody[i];
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+        i++;
+      } else if (ch === '/' && sectionBody[i + 1] === '/') {
+        while (i < len && sectionBody[i] !== '\n') i++;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readQuoted = (): string => {
+    i++; // skip opening "
+    let val = '';
+    while (i < len) {
+      const ch = sectionBody[i];
+      if (ch === '\\' && i + 1 < len) {
+        val += sectionBody[i + 1];
+        i += 2;
+      } else if (ch === '"') {
+        i++;
+        break;
+      } else {
+        val += ch;
+        i++;
+      }
+    }
+    return val;
+  };
+
+  while (i < len) {
+    skipWhitespaceAndComments();
+    if (i >= len) break;
+
+    if (sectionBody[i] !== '"') {
+      i++;
+      continue;
+    }
+
+    const key = readQuoted();
+    skipWhitespaceAndComments();
+
+    if (sectionBody[i] === '"') {
+      // Top-level scalar key-value pair, skip value
+      readQuoted();
+    } else if (sectionBody[i] === '{') {
+      i++; // skip opening {
+      const bodyStart = i;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        const ch = sectionBody[i];
+        if (ch === '"') {
+          readQuoted();
+        } else if (ch === '/' && sectionBody[i + 1] === '/') {
+          while (i < len && sectionBody[i] !== '\n') i++;
+        } else if (ch === '{') {
+          depth++;
+          i++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            blocks.push({ key, body: sectionBody.slice(bodyStart, i) });
+            i++;
+            break;
+          }
+          i++;
+        } else {
+          i++;
+        }
+      }
+    }
+  }
+
+  return blocks;
+}
+
+function parseCompatibilityToolVdf(vdfPath: string): Array<{ id: string; displayName?: string }> {
+  try {
+    if (!fs.existsSync(vdfPath)) return [];
+    const content = fs.readFileSync(vdfPath, 'utf-8');
+    const compatToolsBody = extractVdfSectionBody(content, 'compat_tools');
+    if (!compatToolsBody) return [];
+
+    const tools: Array<{ id: string; displayName?: string }> = [];
+    for (const block of parseVdfSubBlocks(compatToolsBody)) {
+      const id = block.key.trim();
+      if (!id) continue;
+      const displayMatch = block.body.match(/"display_name"\s+"([^"]*)"/i);
+      const displayName = displayMatch?.[1]?.trim() || undefined;
+      tools.push({ id, displayName });
+    }
+    return tools;
+  } catch {
+    return [];
+  }
+}
+
+export function scanAvailableProtonVersions(): ProtonVersionInfo[] {
+  const results: ProtonVersionInfo[] = [];
+  const seenIds = new Set<string>();
+  const hostRoot = settingsQueries.get('host_root', config.hostRoot);
+
+  // Collect home user directories across /host_root/home/* and /home/*
+  const homeUsers: string[] = [];
+  const seenHomeUsers = new Set<string>();
+  const homeRoots = new Set<string>([
+    path.join(hostRoot, 'home'),
+    '/host_root/home',
+    ...(config.isWindows ? [] : ['/home']),
+  ]);
+  for (const hRoot of homeRoots) {
+    try {
+      if (!fs.existsSync(hRoot)) continue;
+      const entries = fs.readdirSync(hRoot, { withFileTypes: true });
+      for (const e of entries) {
+        if (e.isDirectory() || e.isSymbolicLink()) {
+          addUniqueExistingDir(path.join(hRoot, e.name), seenHomeUsers, homeUsers);
+        }
+      }
+    } catch {}
+  }
+
+  // 1. Scan custom compatibilitytools.d directories (GE-Proton, Proton-CachyOS, etc.)
+  const compatDirs: string[] = [];
+  const seenCompatDirs = new Set<string>();
+
+  const rawUserdata = getSteamUserdataDir();
+  const internalUserdata = toInternalPath(rawUserdata);
+  if (internalUserdata) {
+    addUniqueExistingDir(
+      path.join(path.dirname(internalUserdata), 'compatibilitytools.d'),
+      seenCompatDirs,
+      compatDirs
+    );
+  }
+
+  for (const userHome of homeUsers) {
+    addUniqueExistingDir(path.join(userHome, '.local/share/Steam/compatibilitytools.d'), seenCompatDirs, compatDirs);
+    addUniqueExistingDir(path.join(userHome, '.steam/steam/compatibilitytools.d'), seenCompatDirs, compatDirs);
+    addUniqueExistingDir(path.join(userHome, '.steam/root/compatibilitytools.d'), seenCompatDirs, compatDirs);
+    addUniqueExistingDir(
+      path.join(userHome, '.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d'),
+      seenCompatDirs,
+      compatDirs
+    );
+  }
+
+  addUniqueExistingDir('/host_root/usr/share/steam/compatibilitytools.d', seenCompatDirs, compatDirs);
+  addUniqueExistingDir('/host_root/usr/local/share/steam/compatibilitytools.d', seenCompatDirs, compatDirs);
+  if (!config.isWindows) {
+    addUniqueExistingDir('/usr/share/steam/compatibilitytools.d', seenCompatDirs, compatDirs);
+    addUniqueExistingDir('/usr/local/share/steam/compatibilitytools.d', seenCompatDirs, compatDirs);
+  }
+
+  for (const compatDir of compatDirs) {
+    try {
+      const entries = fs.readdirSync(compatDir, { withFileTypes: true });
+      for (const entry of entries) {
+        const subDir = path.join(compatDir, entry.name);
+        try {
+          if (!entry.isDirectory() && !(entry.isSymbolicLink() && fs.statSync(subDir).isDirectory())) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+
+        const vdfPath = path.join(subDir, 'compatibilitytool.vdf');
+        const vdfTools = parseCompatibilityToolVdf(vdfPath);
+
+        if (vdfTools.length > 0) {
+          for (const t of vdfTools) {
+            if (!seenIds.has(t.id)) {
+              seenIds.add(t.id);
+              results.push({
+                id: t.id,
+                name: t.displayName || t.id,
+                source: 'custom',
+                path: toCleanPath(subDir),
+              });
+            }
+          }
+        } else {
+          const hasProtonBin = fs.existsSync(path.join(subDir, 'proton'));
+          const hasManifest = fs.existsSync(path.join(subDir, 'toolmanifest.vdf'));
+          if (hasProtonBin || hasManifest) {
+            const id = entry.name.trim();
+            if (id && !seenIds.has(id)) {
+              seenIds.add(id);
+              results.push({
+                id,
+                name: id,
+                source: 'custom',
+                path: toCleanPath(subDir),
+              });
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Scan official Steam Proton installations in steamapps/common
+  const commonDirs: string[] = [];
+  const seenCommonDirs = new Set<string>();
+
+  for (const libDir of findSteamLibraryFolders()) {
+    addUniqueExistingDir(path.join(libDir, 'steamapps', 'common'), seenCommonDirs, commonDirs);
+  }
+  for (const userHome of homeUsers) {
+    addUniqueExistingDir(path.join(userHome, '.local/share/Steam/steamapps/common'), seenCommonDirs, commonDirs);
+  }
+
+  for (const commonDir of commonDirs) {
+    try {
+      const entries = fs.readdirSync(commonDir, { withFileTypes: true });
+      for (const entry of entries) {
+        const folderName = entry.name;
+        const lower = folderName.toLowerCase();
+        if (!lower.startsWith('proton')) continue;
+        if (lower.includes('easyanticheat') || lower.includes('battleye')) continue;
+
+        const fullDir = path.join(commonDir, folderName);
+        try {
+          if (!entry.isDirectory() && !(entry.isSymbolicLink() && fs.statSync(fullDir).isDirectory())) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+
+        const hasProtonBin = fs.existsSync(path.join(fullDir, 'proton'));
+        const vdfPath = path.join(fullDir, 'compatibilitytool.vdf');
+        const hasVdf = fs.existsSync(vdfPath);
+        if (!hasProtonBin && !hasVdf) continue;
+
+        let id = '';
+        let name = '';
+
+        if (lower.includes('experimental')) {
+          id = 'proton_experimental';
+          name = 'Proton Experimental';
+        } else if (lower.includes('hotfix')) {
+          id = 'proton_hotfix';
+          name = 'Proton Hotfix';
+        } else if (/^proton[\s_-]+10\b/i.test(lower)) {
+          id = 'proton_10';
+          name = 'Proton 10.0';
+        } else if (/^proton[\s_-]+9\b/i.test(lower)) {
+          id = 'proton_9';
+          name = 'Proton 9.0';
+        } else if (/^proton[\s_-]+8\b/i.test(lower)) {
+          id = 'proton_8';
+          name = 'Proton 8.0';
+        } else if (/^proton[\s_-]+7\b/i.test(lower)) {
+          id = 'proton_7';
+          name = 'Proton 7.0';
+        } else {
+          const vdfTools = parseCompatibilityToolVdf(vdfPath);
+          if (vdfTools.length > 0) {
+            id = vdfTools[0].id;
+            name = vdfTools[0].displayName || folderName;
+          } else {
+            id = normalizeCompatTool(folderName);
+            name = folderName;
+          }
+        }
+
+        if (id && !seenIds.has(id)) {
+          seenIds.add(id);
+          results.push({
+            id,
+            name,
+            source: 'official',
+            path: toCleanPath(fullDir),
+          });
+        }
+      }
+    } catch {}
+  }
+
+  // 3. Builtin fallback set (guarantee proton_experimental is always present)
+  const builtinFallbacks: ProtonVersionInfo[] = [
+    { id: 'proton_experimental', name: 'Proton Experimental', source: 'builtin' },
+    { id: 'proton_hotfix', name: 'Proton Hotfix', source: 'builtin' },
+    { id: 'proton_10', name: 'Proton 10.0', source: 'builtin' },
+    { id: 'proton_9', name: 'Proton 9.0', source: 'builtin' },
+    { id: 'proton_8', name: 'Proton 8.0', source: 'builtin' },
+  ];
+
+  if (!seenIds.has('proton_experimental')) {
+    for (const b of builtinFallbacks) {
+      if (!seenIds.has(b.id)) {
+        seenIds.add(b.id);
+        results.push(b);
+      }
+    }
+  }
+
+  // 4. Sort: custom (natural descending) -> official -> builtin
+  const sourceOrder: Record<ProtonVersionInfo['source'], number> = {
+    custom: 0,
+    official: 1,
+    builtin: 2,
+  };
+  const officialOrder: Record<string, number> = {
+    proton_experimental: 0,
+    proton_hotfix: 1,
+    proton_10: 2,
+    proton_9: 3,
+    proton_8: 4,
+    proton_7: 5,
+  };
+
+  results.sort((a, b) => {
+    const sDiff = sourceOrder[a.source] - sourceOrder[b.source];
+    if (sDiff !== 0) return sDiff;
+
+    if (a.source === 'custom') {
+      return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' });
+    }
+
+    const oA = officialOrder[a.id] ?? 99;
+    const oB = officialOrder[b.id] ?? 99;
+    if (oA !== oB) return oA - oB;
+    return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' });
+  });
+
+  return results;
+}
+
+export function readCompatToolMappings(): Record<string, string> {
+  const mappings: Record<string, string> = {};
+  const files = getSteamConfigFiles();
+
+  // Sort oldest -> newest by mtime so the most recently updated Steam config wins
+  const orderedFiles = [...files].sort((a, b) => {
+    try {
+      return fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs;
+    } catch {
+      return 0;
+    }
+  });
+
+  for (const file of orderedFiles) {
+    try {
+      const content = fs.readFileSync(file, 'utf-8');
+      const mappingBody = extractVdfSectionBody(content, 'CompatToolMapping');
+      if (!mappingBody) continue;
+
+      for (const appBlock of parseVdfSubBlocks(mappingBody)) {
+        const rawAppId = appBlock.key.trim();
+        if (!rawAppId) continue;
+
+        const nameMatch = appBlock.body.match(/"name"\s+"([^"]*)"/i);
+        const rawToolName = nameMatch?.[1]?.trim();
+        if (!rawToolName) continue;
+
+        const normalizedTool = normalizeCompatTool(rawToolName);
+        mappings[rawAppId] = normalizedTool;
+        if (/^-?\d+$/.test(rawAppId)) {
+          const unsignedKey = String(Number(rawAppId) >>> 0);
+          mappings[unsignedKey] = normalizedTool;
+        }
+      }
+    } catch {}
+  }
+
+  return mappings;
 }
 
 function getSteamConfigFiles(): string[] {
@@ -931,12 +1463,14 @@ function updateCompatToolInVdf(filePath: string, appId: number, toolName: string
 
     // Global cleanup of invalid display names in existing CompatToolMapping
     content = content.replace(/"name"\s+"Proton Experimental"/g, '"name"\t\t"proton_experimental"');
+    content = content.replace(/"name"\s+"Proton 10\.0"/g, '"name"\t\t"proton_10"');
     content = content.replace(/"name"\s+"Proton 9\.0"/g, '"name"\t\t"proton_9"');
     content = content.replace(/"name"\s+"Proton 8\.0"/g, '"name"\t\t"proton_8"');
+    content = content.replace(/"name"\s+"Proton 7\.0"/g, '"name"\t\t"proton_7"');
     content = content.replace(/"name"\s+"Proton Hotfix"/g, '"name"\t\t"proton_hotfix"');
 
-    // 1. If this appId already exists in the file, update its "name" property
-    const appRegex = new RegExp(`("${appIdStr}"\\s*\\{[\\s\\S]*?"name"\\s+")[^"]*(")`);
+    // 1. If this appId already exists in a CompatToolMapping entry, update its "name" property (stay within its { ... } block)
+    const appRegex = new RegExp(`("${appIdStr}"\\s*\\{[^}]*?"name"\\s+")[^"]*(")`);
     if (appRegex.test(content)) {
       content = content.replace(appRegex, `$1${toolName}$2`);
       fs.writeFileSync(filePath, content, 'utf-8');
@@ -1415,7 +1949,8 @@ async function autoCreateShortcut(params: {
   }
 
   const appId = generateSteamAppId(cleanExe, params.appName);
-  const compatTool = normalizeCompatTool(params.compatTool || 'proton_experimental');
+  const defaultProton = settingsQueries.get('default_proton_version', 'proton_experimental');
+  const compatTool = normalizeCompatTool(params.compatTool || defaultProton);
 
   const newShortcut: SteamShortcut = {
     appid: appId,
@@ -2325,8 +2860,6 @@ export async function steamRoutes(fastify: FastifyInstance) {
       const parsed = parseBinaryVdf(buffer);
       const rawShortcuts = parsed.shortcuts || {};
 
-      const shortcuts: SteamShortcut[] = Object.values(rawShortcuts);
-
       // Auto-repair / normalize any existing CompatToolMapping entries in config.vdf & localconfig.vdf
       const files = getSteamConfigFiles();
       for (const file of files) {
@@ -2346,6 +2879,21 @@ export async function steamRoutes(fastify: FastifyInstance) {
           }
         } catch {}
       }
+
+      const compatMappings = readCompatToolMappings();
+      const defaultProton = normalizeCompatTool(
+        settingsQueries.get('default_proton_version', 'proton_experimental')
+      );
+      const shortcuts: SteamShortcut[] = (Object.values(rawShortcuts) as SteamShortcut[]).map((s) => {
+        const unsignedAppId = s.appid !== undefined && s.appid !== null ? (Number(s.appid) >>> 0) : null;
+        const mappedTool = unsignedAppId !== null ? compatMappings[String(unsignedAppId)] : undefined;
+        const resolvedCompatTool =
+          mappedTool || (s.compat_tool ? normalizeCompatTool(s.compat_tool) : '') || defaultProton;
+        return {
+          ...s,
+          compat_tool: resolvedCompatTool,
+        };
+      });
 
       return {
         found: true,
@@ -2419,7 +2967,8 @@ export async function steamRoutes(fastify: FastifyInstance) {
       });
     }
 
-    const chosenTool = normalizeCompatTool(compatTool || 'proton_experimental');
+    const defaultProton = settingsQueries.get('default_proton_version', 'proton_experimental');
+    const chosenTool = normalizeCompatTool(compatTool || defaultProton);
 
     const newShortcut: SteamShortcut = {
       appid: appId,
@@ -2552,6 +3101,141 @@ export async function steamRoutes(fastify: FastifyInstance) {
     } catch (err: any) {
       return reply.status(500).send({ error: err.message });
     }
+  });
+
+  // Update an existing shortcut across all user shortcuts.vdf files (preserving appid & grid artwork)
+  fastify.put('/shortcuts/:appId', async (request, reply) => {
+    const { appId } = request.params as { appId: string };
+    const {
+      appName,
+      exe,
+      startDir,
+      launchOptions,
+      compatTool,
+    } = (request.body || {}) as {
+      appName?: string;
+      exe?: string;
+      startDir?: string;
+      launchOptions?: string;
+      compatTool?: string;
+    };
+
+    const parsedAppId = Number(appId);
+    if (!appId || !/^-?\d+$/.test(appId.trim()) || !Number.isFinite(parsedAppId)) {
+      return reply.status(400).send({ error: 'Некорректный appId ярлыка' });
+    }
+
+    const numAppId = parsedAppId >>> 0;
+    const allUserDirs = findAllSteamUserConfigDirs();
+    if (allUserDirs.length === 0) {
+      return reply.status(404).send({ error: 'Каталоги пользователей Steam не найдены' });
+    }
+
+    const primary = findSteamUserConfigDir();
+    const normalizedCompatTool = compatTool !== undefined ? normalizeCompatTool(compatTool) : undefined;
+
+    let updatedAny = false;
+    let updatedEntry: SteamShortcut | null = null;
+
+    for (const steamPaths of allUserDirs) {
+      if (!fs.existsSync(steamPaths.shortcutsFile)) continue;
+      try {
+        const buf = fs.readFileSync(steamPaths.shortcutsFile);
+        const parsed = parseBinaryVdf(buf);
+        if (!parsed.shortcuts) continue;
+
+        let modified = false;
+        for (const [k, v] of Object.entries(parsed.shortcuts)) {
+          const entry = v as SteamShortcut;
+          if (!entry || entry.appid === undefined || entry.appid === null) continue;
+          if ((Number(entry.appid) >>> 0) === numAppId) {
+            const nextEntry: SteamShortcut = { ...entry };
+            if (appName !== undefined && appName.trim()) {
+              nextEntry.AppName = appName.trim();
+            }
+            if (exe !== undefined) {
+              const cleanExe = exe.replace(/^["']+|["']+$/g, '').trim();
+              if (cleanExe) {
+                nextEntry.Exe = `"${cleanExe}"`;
+              }
+            }
+            if (startDir !== undefined) {
+              const cleanStartDir = startDir.replace(/^["']+|["']+$/g, '').trim();
+              if (cleanStartDir) {
+                nextEntry.StartDir = `"${cleanStartDir}"`;
+              }
+            }
+            if (launchOptions !== undefined) {
+              nextEntry.LaunchOptions = launchOptions;
+            }
+            if (normalizedCompatTool !== undefined) {
+              nextEntry.compat_tool = normalizedCompatTool;
+            }
+
+            parsed.shortcuts[k] = nextEntry;
+            modified = true;
+            updatedAny = true;
+
+            if (!updatedEntry || (primary && steamPaths.userId === primary.userId)) {
+              updatedEntry = nextEntry;
+            }
+          }
+        }
+
+        if (modified) {
+          try {
+            fs.copyFileSync(steamPaths.shortcutsFile, `${steamPaths.shortcutsFile}.bak`);
+            preserveSteamOwnership(`${steamPaths.shortcutsFile}.bak`, steamPaths.userDir);
+          } catch {}
+          writeSteamFileSync(steamPaths.shortcutsFile, serializeBinaryVdf(parsed), steamPaths.userDir);
+        }
+      } catch (err: any) {
+        console.warn(`[Steam] Error updating shortcut in ${steamPaths.shortcutsFile}:`, err.message);
+      }
+    }
+
+    if (!updatedAny || !updatedEntry) {
+      return reply.status(404).send({ error: 'Ярлык не найден в shortcuts.vdf' });
+    }
+
+    if (normalizedCompatTool !== undefined) {
+      applyCompatToolMapping(numAppId, normalizedCompatTool);
+    }
+
+    return {
+      message: 'Ярлык успешно обновлен',
+      shortcut: updatedEntry,
+    };
+  });
+
+  // List available Proton versions (custom from compatibilitytools.d, official, and builtin fallback)
+  fastify.get('/proton-versions', async (request, reply) => {
+    try {
+      const versions = scanAvailableProtonVersions();
+      const defaultVersion = normalizeCompatTool(
+        settingsQueries.get('default_proton_version', 'proton_experimental')
+      );
+      return {
+        versions,
+        defaultVersion,
+      };
+    } catch (err: any) {
+      return reply.status(500).send({
+        error: 'Failed to scan Proton versions',
+        details: err.message,
+      });
+    }
+  });
+
+  // Set default Proton version
+  fastify.post('/default-proton', async (request, reply) => {
+    const { version } = (request.body || {}) as { version?: string };
+    const defaultVersion = normalizeCompatTool(version);
+    settingsQueries.set('default_proton_version', defaultVersion);
+    return {
+      defaultVersion,
+      message: `Версия Proton по умолчанию установлена: ${defaultVersion}`,
+    };
   });
 
   // Delete shortcut from shortcuts.vdf across all user directories (with optional disk deletion)

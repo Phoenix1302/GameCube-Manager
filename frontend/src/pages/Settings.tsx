@@ -252,7 +252,7 @@ export const Settings: React.FC = () => {
           </h1>
           <div className="flex flex-wrap items-center gap-2 mt-1">
             <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-steam-cyan/15 text-steam-cyan border border-steam-cyan/30">
-              v1.2.2
+              v1.2.3
             </span>
             <span className="text-sm text-slate-400">
               {isAdmin

@@ -26,11 +26,59 @@ import {
   Check,
   FileCode,
   Settings2,
+  Edit3,
+  ChevronDown,
+  ChevronUp,
+  Terminal,
 } from 'lucide-react';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmContext';
 import { SteamShortcut, SteamGridAsset } from '../types';
+
+interface ProtonVersionInfo {
+  id: string;
+  name: string;
+  source: 'custom' | 'official' | 'builtin';
+  path?: string;
+}
+
+const LAUNCH_OPTION_PRESETS: Array<{ label: string; token: string; value: string; isEnv?: boolean }> = [
+  { label: 'gamemoderun %command%', token: 'gamemoderun', value: 'gamemoderun %command%' },
+  { label: 'MANGOHUD=1 %command%', token: 'MANGOHUD=1', value: 'MANGOHUD=1 %command%', isEnv: true },
+  { label: 'PROTON_USE_WINED3D=1 %command%', token: 'PROTON_USE_WINED3D=1', value: 'PROTON_USE_WINED3D=1 %command%', isEnv: true },
+  { label: 'PROTON_NO_ESYNC=1 %command%', token: 'PROTON_NO_ESYNC=1', value: 'PROTON_NO_ESYNC=1 %command%', isEnv: true },
+];
+
+function toggleLaunchOptionPreset(
+  current: string,
+  preset: { token: string; value: string; isEnv?: boolean }
+): string {
+  const tokens = current.trim() ? current.trim().split(/\s+/) : [];
+  if (tokens.includes(preset.token)) {
+    const remaining = tokens.filter((t) => t !== preset.token);
+    if (remaining.length === 0 || (remaining.length === 1 && remaining[0] === '%command%')) {
+      return '';
+    }
+    return remaining.join(' ');
+  }
+
+  if (tokens.length === 0) {
+    return preset.value;
+  }
+
+  const cmdIdx = tokens.indexOf('%command%');
+  if (cmdIdx !== -1) {
+    const beforeCmd = tokens.slice(0, cmdIdx);
+    const afterCmd = tokens.slice(cmdIdx + 1);
+    const nextBefore = preset.isEnv
+      ? [preset.token, ...beforeCmd]
+      : [...beforeCmd, preset.token];
+    return [...nextBefore, '%command%', ...afterCmd].join(' ');
+  }
+
+  return [preset.token, '%command%', ...tokens].join(' ');
+}
 
 export const SteamLibrary: React.FC = () => {
   const navigate = useNavigate();
@@ -50,6 +98,24 @@ export const SteamLibrary: React.FC = () => {
   // Existing shortcuts
   const [shortcuts, setShortcuts] = useState<SteamShortcut[]>([]);
   const [loadingShortcuts, setLoadingShortcuts] = useState(true);
+
+  // Proton versions & default Proton
+  const [protonVersions, setProtonVersions] = useState<ProtonVersionInfo[]>([]);
+  const [defaultProton, setDefaultProton] = useState('proton_experimental');
+  const [loadingProtons, setLoadingProtons] = useState(false);
+  const [savingDefaultProton, setSavingDefaultProton] = useState(false);
+
+  // Edit Shortcut Modal state
+  const [editTarget, setEditTarget] = useState<SteamShortcut | null>(null);
+  const [editAppName, setEditAppName] = useState('');
+  const [editExe, setEditExe] = useState('');
+  const [editStartDir, setEditStartDir] = useState('');
+  const [editLaunchOptions, setEditLaunchOptions] = useState('');
+  const [editCompatTool, setEditCompatTool] = useState('proton_experimental');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Tab 2 manual add collapsible accordion
+  const [manualFormOpen, setManualFormOpen] = useState(false);
 
   // Smart Add to Steam Modal state
   const [smartModalOpen, setSmartModalOpen] = useState(false);
@@ -89,6 +155,7 @@ export const SteamLibrary: React.FC = () => {
   const [selectedModalBanner, setSelectedModalBanner] = useState<string | null>(null);
   const [selectedModalHero, setSelectedModalHero] = useState<string | null>(null);
   const [selectedModalLogo, setSelectedModalLogo] = useState<string | null>(null);
+  const [failedArtUrls, setFailedArtUrls] = useState<Set<string>>(new Set());
 
   // New shortcut wizard form
   const [appName, setAppName] = useState('');
@@ -122,7 +189,188 @@ export const SteamLibrary: React.FC = () => {
   useEffect(() => {
     loadInstalledGames();
     loadShortcuts();
+    loadProtonVersions();
   }, []);
+
+  const loadProtonVersions = async (notify = false) => {
+    try {
+      setLoadingProtons(true);
+      const res = await api.get('/steam/proton-versions');
+      const versions: ProtonVersionInfo[] = res.data.versions || [];
+      const defVer: string = res.data.defaultVersion || 'proton_experimental';
+      setProtonVersions(versions);
+      setDefaultProton(defVer);
+      setCompatTool((prev) => (prev === 'proton_experimental' ? defVer : prev));
+      if (notify) {
+        setSuccessMsg(`Найдено версий Proton: ${versions.length}. По умолчанию: ${versions.find((v) => v.id === defVer)?.name || defVer}`);
+        setTimeout(() => setSuccessMsg(null), 4000);
+      }
+    } catch (err) {
+      console.error('Failed to load Proton versions', err);
+    } finally {
+      setLoadingProtons(false);
+    }
+  };
+
+  const handleDefaultProtonChange = async (version: string) => {
+    const previous = defaultProton;
+    setDefaultProton(version);
+    setCompatTool(version);
+    try {
+      setSavingDefaultProton(true);
+      const res = await api.post('/steam/default-proton', { version });
+      const saved = res.data.defaultVersion || version;
+      setDefaultProton(saved);
+      setCompatTool(saved);
+      const label = protonVersions.find((v) => v.id === saved)?.name || saved;
+      setSuccessMsg(res.data.message || `Версия Proton по умолчанию установлена: ${label}`);
+      setTimeout(() => setSuccessMsg(null), 5000);
+    } catch (err: any) {
+      setDefaultProton(previous);
+      await alert({
+        title: 'Ошибка сохранения Proton',
+        message: err.response?.data?.error || err.message,
+        variant: 'danger',
+      });
+    } finally {
+      setSavingDefaultProton(false);
+    }
+  };
+
+  const openEditShortcutModal = (shortcut: SteamShortcut) => {
+    const stripQuotes = (val?: string) => (val || '').replace(/^["']+|["']+$/g, '').trim();
+    setEditTarget(shortcut);
+    setEditAppName(shortcut.AppName || '');
+    setEditExe(stripQuotes(shortcut.Exe));
+    setEditStartDir(stripQuotes(shortcut.StartDir));
+    setEditLaunchOptions(shortcut.LaunchOptions || '');
+    setEditCompatTool(shortcut.compat_tool || defaultProton);
+  };
+
+  const handleSaveShortcutEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget?.appid) return;
+    if (!editAppName.trim() || !editExe.trim()) {
+      await alert({
+        title: 'Внимание',
+        message: 'Укажите название игры и путь к исполняемому файлу',
+        variant: 'warning',
+      });
+      return;
+    }
+
+    try {
+      setSavingEdit(true);
+      await api.put(`/steam/shortcuts/${editTarget.appid}`, {
+        appName: editAppName.trim(),
+        exe: editExe.trim(),
+        startDir: editStartDir.trim(),
+        launchOptions: editLaunchOptions.trim(),
+        compatTool: editCompatTool,
+      });
+      const updatedName = editAppName.trim();
+      setEditTarget(null);
+      await Promise.all([loadShortcuts(), loadInstalledGames()]);
+      setSuccessMsg(
+        `Настройки ярлыка «${updatedName}» обновлены! Нажмите «Применить в SteamOS» или перезапустите Steam для применения изменений.`
+      );
+      setTimeout(() => setSuccessMsg(null), 6000);
+    } catch (err: any) {
+      await alert({
+        title: 'Ошибка обновления ярлыка',
+        message: err.response?.data?.error || err.message,
+        variant: 'danger',
+      });
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const renderProtonSelectOptions = (currentValue?: string) => {
+    const customVersions = protonVersions.filter((v) => v.source === 'custom');
+    const steamVersions = protonVersions.filter((v) => v.source !== 'custom');
+    const hasCurrent = !currentValue || protonVersions.some((v) => v.id === currentValue);
+
+    return (
+      <>
+        {!hasCurrent && currentValue && (
+          <option value={currentValue}>{currentValue} (текущая)</option>
+        )}
+        {protonVersions.length === 0 ? (
+          <option value="proton_experimental">Proton Experimental (По умолчанию)</option>
+        ) : (
+          <>
+            {customVersions.length > 0 && (
+              <optgroup label="Сторонние (compatibilitytools.d)">
+                {customVersions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name}{v.id === defaultProton ? ' (По умолчанию)' : ''}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {steamVersions.length > 0 && (
+              <optgroup label="Официальные / Встроенные Steam">
+                {steamVersions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name}{v.id === defaultProton ? ' (По умолчанию)' : ''}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </>
+        )}
+      </>
+    );
+  };
+
+  const getProtonDisplayName = (id?: string) => {
+    const target = id || defaultProton;
+    return protonVersions.find((v) => v.id === target)?.name || target;
+  };
+
+  const isCustomProton = (id?: string) => {
+    const target = id || defaultProton;
+    const found = protonVersions.find((v) => v.id === target);
+    if (found) return found.source === 'custom';
+    return /ge-|wine-ge|cachy|tkg|custom/i.test(target);
+  };
+
+  const renderLaunchPresetsBar = (value: string, onChange: (next: string) => void) => {
+    const activeTokens = value.trim() ? value.trim().split(/\s+/) : [];
+    return (
+      <div className="flex flex-wrap items-center gap-1.5 mt-2">
+        {LAUNCH_OPTION_PRESETS.map((preset) => {
+          const isActive = activeTokens.includes(preset.token);
+          return (
+            <button
+              key={preset.token}
+              type="button"
+              onClick={() => onChange(toggleLaunchOptionPreset(value, preset))}
+              className={`px-2 py-0.5 rounded-md text-[11px] font-mono border transition-colors cursor-pointer ${
+                isActive
+                  ? 'bg-steam-blue/25 border-steam-blue text-steam-cyan font-semibold'
+                  : 'bg-slate-900/70 border-steam-border text-slate-400 hover:text-slate-200 hover:border-slate-500'
+              }`}
+              title={`Добавить или убрать: ${preset.value}`}
+            >
+              {isActive ? '✓ ' : '+ '}
+              {preset.label}
+            </button>
+          );
+        })}
+        {value.trim().length > 0 && (
+          <button
+            type="button"
+            onClick={() => onChange('')}
+            className="px-2 py-0.5 rounded-md text-[11px] border border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 transition-colors cursor-pointer"
+          >
+            Очистить
+          </button>
+        )}
+      </div>
+    );
+  };
 
   const loadInstalledGames = async () => {
     try {
@@ -300,6 +548,8 @@ export const SteamLibrary: React.FC = () => {
       setAppName('');
       setExePath('');
       setStartDir('');
+      setLaunchOptions('');
+      setCompatTool(defaultProton);
       setSelectedPoster(null);
       setSelectedHero(null);
       setSelectedLogo(null);
@@ -334,10 +584,28 @@ export const SteamLibrary: React.FC = () => {
     });
   };
 
+  const markArtUrlFailed = (
+    thumbUrl: string,
+    kind: 'poster' | 'banner' | 'hero' | 'logo',
+    fullUrl: string
+  ) => {
+    setFailedArtUrls((prev) => {
+      if (prev.has(thumbUrl)) return prev;
+      const next = new Set(prev);
+      next.add(thumbUrl);
+      return next;
+    });
+    if (kind === 'poster' && selectedModalPoster === fullUrl) setSelectedModalPoster(null);
+    if (kind === 'banner' && selectedModalBanner === fullUrl) setSelectedModalBanner(null);
+    if (kind === 'hero' && selectedModalHero === fullUrl) setSelectedModalHero(null);
+    if (kind === 'logo' && selectedModalLogo === fullUrl) setSelectedModalLogo(null);
+  };
+
   const loadArtworkCandidates = async (query: string, appId?: number | null) => {
     if (!query && !appId) return;
     try {
       setLoadingModalArtworks(true);
+      setFailedArtUrls(new Set());
       const res = await api.get('/steam/artwork-candidates', {
         params: {
           name: query.trim() || undefined,
@@ -381,7 +649,7 @@ export const SteamLibrary: React.FC = () => {
     setModalAppName(initialName);
     setArtworkSearchQuery(initialName);
     setModalGamePath(initialPath);
-    setModalCompatTool(game?.shortcutCompatTool || 'proton_experimental');
+    setModalCompatTool(game?.shortcutCompatTool || defaultProton || 'proton_experimental');
     setModalLaunchOptions(game?.shortcutLaunchOptions || '');
     setModalInstallArtwork(true);
     setModalArtworkTab('poster');
@@ -389,6 +657,7 @@ export const SteamLibrary: React.FC = () => {
     setSelectedModalBanner(null);
     setSelectedModalHero(null);
     setSelectedModalLogo(null);
+    setFailedArtUrls(new Set());
     setModalArtworks({
       resolvedSteamAppId: null,
       posters: [],
@@ -615,6 +884,11 @@ export const SteamLibrary: React.FC = () => {
 
   const validGamesCount = installedGames.filter((g) => !isTechnicalGame(g)).length;
 
+  const visiblePosters = modalArtworks.posters.filter((item) => !failedArtUrls.has(item.thumb));
+  const visibleBanners = modalArtworks.banners.filter((item) => !failedArtUrls.has(item.thumb));
+  const visibleHeroes = modalArtworks.heroes.filter((item) => !failedArtUrls.has(item.thumb));
+  const visibleLogos = modalArtworks.logos.filter((item) => !failedArtUrls.has(item.thumb));
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 animate-in fade-in duration-300">
       <div className="flex flex-col gap-4 mb-6">
@@ -701,6 +975,53 @@ export const SteamLibrary: React.FC = () => {
             })}
           </div>
         )}
+
+        {/* Row 3: Default Proton Selector & Rescan Bar */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-steam-card/80 border border-steam-border/70 shadow-sm">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-purple-500/15 border border-purple-500/30 flex items-center justify-center flex-shrink-0">
+              <Cpu className="w-4 h-4 text-purple-300" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
+                <span>Proton по умолчанию</span>
+                {protonVersions.length > 0 && (
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-steam-border/60">
+                    {protonVersions.length} верс.
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400 truncate">
+                Используется при создании новых ярлыков (включая GE-Proton из compatibilitytools.d)
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 w-full sm:w-auto min-w-0">
+            <div className="relative flex-1 sm:w-64 min-w-0">
+              <select
+                value={defaultProton}
+                onChange={(e) => handleDefaultProtonChange(e.target.value)}
+                disabled={savingDefaultProton || loadingProtons}
+                className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 text-xs font-medium rounded-xl px-3 py-2 border border-steam-border focus:outline-none focus:border-steam-accent disabled:opacity-60 cursor-pointer"
+                aria-label="Версия Proton по умолчанию"
+              >
+                {renderProtonSelectOptions(defaultProton)}
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => loadProtonVersions(true)}
+              disabled={loadingProtons}
+              className="px-3 py-2 rounded-xl bg-steam-nav hover:bg-slate-800 text-slate-200 hover:text-white border border-steam-border text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap flex-shrink-0"
+              title="Пересканировать установленные версии Proton и GE-Proton в системе"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-steam-cyan ${loadingProtons ? 'animate-spin' : ''}`} />
+              <span className="hidden xs:inline sm:inline">Сканировать Proton</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Tabs navigation */}
@@ -953,192 +1274,264 @@ export const SteamLibrary: React.FC = () => {
 
       {/* TAB 2: NON-STEAM SHORTCUTS WIZARD & TABLE */}
       {activeTab === 'shortcuts' && (
-        <div className="space-y-8">
-          {/* Main Wizard Form */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-10">
-              <div className="lg:col-span-2 space-y-6">
-                <form onSubmit={handleSaveToSteam} className="p-6 rounded-2xl bg-steam-card border border-steam-border/80 shadow-xl space-y-5">
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    <Plus className="w-5 h-5 text-steam-blue" />
-                    Параметры запуска новой игры
+        <div className="space-y-6">
+          {/* Collapsible Unified Manual Add Card */}
+          <div className="rounded-2xl bg-steam-card border border-steam-border/80 shadow-xl overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setManualFormOpen((prev) => !prev)}
+              className="w-full px-5 py-4 flex items-center justify-between gap-3 hover:bg-steam-cardHover/40 transition-colors cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-steam-blue/15 border border-steam-blue/30 flex items-center justify-center flex-shrink-0">
+                  <Plus className="w-5 h-5 text-steam-blue" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm sm:text-base font-bold text-white truncate">
+                    Добавить сторонний ярлык вручную
                   </h3>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                      Название игры (в библиотеке Steam) *
-                    </label>
-                    <input
-                      type="text"
-                      value={appName}
-                      onChange={(e) => setAppName(e.target.value)}
-                      placeholder="Например: Cyberpunk 2077"
-                      required
-                      className="w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                      Путь к исполняемому файлу (.exe / .sh) *
-                    </label>
-                    <input
-                      type="text"
-                      value={exePath}
-                      onChange={(e) => handleExeChange(e.target.value)}
-                      placeholder="/mnt/game_data/Games/GodOfWar/GoW.exe"
-                      required
-                      className="w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                        Рабочая папка (StartDir)
-                      </label>
-                      <input
-                        type="text"
-                        value={startDir}
-                        onChange={(e) => setStartDir(e.target.value)}
-                        placeholder="/mnt/game_data/Games/GodOfWar"
-                        className="w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                        Параметры запуска (Launch Options)
-                      </label>
-                      <input
-                        type="text"
-                        value={launchOptions}
-                        onChange={(e) => setLaunchOptions(e.target.value)}
-                        placeholder="Опционально (по умолчанию пусто)"
-                        className="w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Proton Version Selection */}
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                      Инструмент совместимости Proton
-                    </label>
-                    <select
-                      value={compatTool}
-                      onChange={(e) => setCompatTool(e.target.value)}
-                      className="w-full bg-steam-nav text-slate-100 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
-                    >
-                      <option value="proton_experimental">Proton Experimental (По умолчанию)</option>
-                      <option value="GE-Proton9-20">GE-Proton9-20 (Custom GE)</option>
-                      <option value="proton_9">Proton 9.0</option>
-                      <option value="proton_8">Proton 8.0</option>
-                      <option value="proton_hotfix">Proton Hotfix</option>
-                      <option value="Wine-GE-latest">Wine-GE (Native Wine)</option>
-                    </select>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={saving || !appName.trim() || !exePath.trim()}
-                    className="w-full py-3 rounded-xl bg-gradient-to-r from-steam-blue to-blue-600 hover:from-blue-500 hover:to-blue-700 text-white font-bold text-sm shadow-lg shadow-blue-500/25 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-                  >
-                    {saving ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Сохранение в shortcuts.vdf и загрузка обложек...</span>
-                      </>
-                    ) : (
-                      <>
-                        <FolderSync className="w-4 h-4" />
-                        <span>Добавить игру в Steam и установить обложки</span>
-                      </>
-                    )}
-                  </button>
-                </form>
-              </div>
-
-              {/* SteamGridDB Artworks Picker Sidebar */}
-              <div className="space-y-6">
-                <div className="p-6 rounded-2xl bg-steam-card border border-steam-border/80 shadow-xl space-y-4">
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    <ImageIcon className="w-5 h-5 text-steam-cyan" />
-                    Обложки SteamGridDB
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Найдите игру по названию, чтобы автоматически скачать постер (600x900), баннер (Hero) и логотип.
+                  <p className="text-xs text-slate-400 truncate">
+                    Ручной ввод пути .exe, параметров запуска, Proton и подбор обложек SteamGridDB
                   </p>
-
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={gridSearchTerm}
-                      onChange={(e) => setGridSearchTerm(e.target.value)}
-                      placeholder={appName || 'Название игры...'}
-                      className="flex-1 bg-steam-nav text-slate-100 placeholder-slate-500 text-xs rounded-xl px-3 py-2 border border-steam-border focus:outline-none focus:border-steam-blue"
-                    />
-                    <button
-                      type="button"
-                      onClick={searchSteamGrid}
-                      disabled={searchingGrid}
-                      className="px-3 py-2 rounded-xl bg-steam-blue hover:bg-steam-blueHover text-white text-xs font-semibold"
-                    >
-                      {searchingGrid ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-
-                  {/* Results list */}
-                  {gridSearchResults.length > 0 && (
-                    <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
-                      {gridSearchResults.map((g) => (
-                        <button
-                          key={g.id}
-                          type="button"
-                          onClick={() => selectGridGame(g.id)}
-                          className={`w-full text-left px-3 py-2 rounded-lg text-xs font-medium transition-colors flex items-center justify-between ${
-                            selectedGameId === g.id
-                              ? 'bg-steam-blue text-white'
-                              : 'bg-steam-nav text-slate-300 hover:bg-steam-cardHover'
-                          }`}
-                        >
-                          <span className="truncate">{g.name}</span>
-                          <ChevronRight className="w-3.5 h-3.5 flex-shrink-0" />
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Selected Posters Preview */}
-                  {loadingAssets ? (
-                    <div className="py-6 text-center text-xs text-slate-400">
-                      <Loader2 className="w-5 h-5 text-steam-blue animate-spin mx-auto mb-2" />
-                      Загрузка доступных артов...
-                    </div>
-                  ) : selectedPoster ? (
-                    <div className="space-y-3 pt-2 border-t border-steam-border/60">
-                      <div className="text-xs font-semibold text-slate-300">Выбранные обложки:</div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="aspect-[2/3] bg-slate-900 rounded-lg overflow-hidden border border-steam-border">
-                          <img src={selectedPoster} alt="Poster" className="w-full h-full object-cover" />
-                        </div>
-                        {selectedHero && (
-                          <div className="aspect-[16/9] bg-slate-900 rounded-lg overflow-hidden border border-steam-border">
-                            <img src={selectedHero} alt="Hero" className="w-full h-full object-cover" />
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ) : null}
                 </div>
               </div>
-            </div>
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-steam-nav border border-steam-border text-xs font-semibold text-slate-200 whitespace-nowrap flex-shrink-0">
+                <span>{manualFormOpen ? 'Свернуть' : '+ Добавить ярлык'}</span>
+                {manualFormOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+              </span>
+            </button>
+
+            {manualFormOpen && (
+              <div className="border-t border-steam-border/70 p-5 sm:p-6">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                  {/* Left 7 columns: Manual Shortcut Form */}
+                  <form onSubmit={handleSaveToSteam} className="lg:col-span-7 flex flex-col justify-between space-y-4 min-w-0">
+                    <div className="space-y-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                          Название игры (в библиотеке Steam) *
+                        </label>
+                        <input
+                          type="text"
+                          value={appName}
+                          onChange={(e) => setAppName(e.target.value)}
+                          placeholder="Например: Cyberpunk 2077"
+                          required
+                          className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                          Путь к исполняемому файлу (.exe / .sh) *
+                        </label>
+                        <input
+                          type="text"
+                          value={exePath}
+                          onChange={(e) => handleExeChange(e.target.value)}
+                          placeholder="/mnt/game_data/Games/GodOfWar/GoW.exe"
+                          required
+                          className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="min-w-0">
+                          <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                            Рабочая папка (StartDir)
+                          </label>
+                          <input
+                            type="text"
+                            value={startDir}
+                            onChange={(e) => setStartDir(e.target.value)}
+                            placeholder="/mnt/game_data/Games/GodOfWar"
+                            className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                          />
+                        </div>
+
+                        <div className="min-w-0">
+                          <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                            Инструмент совместимости Proton
+                          </label>
+                          <select
+                            value={compatTool}
+                            onChange={(e) => setCompatTool(e.target.value)}
+                            className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 text-sm rounded-xl px-3.5 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                          >
+                            {renderProtonSelectOptions(compatTool)}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                          Параметры запуска (Launch Options)
+                        </label>
+                        <input
+                          type="text"
+                          value={launchOptions}
+                          onChange={(e) => setLaunchOptions(e.target.value)}
+                          placeholder="Опционально (например: gamemoderun %command%)"
+                          className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                        />
+                        {renderLaunchPresetsBar(launchOptions, setLaunchOptions)}
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={saving || !appName.trim() || !exePath.trim()}
+                      className="w-full py-3 rounded-xl bg-gradient-to-r from-steam-blue to-blue-600 hover:from-blue-500 hover:to-blue-700 text-white font-bold text-sm shadow-lg shadow-blue-500/25 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {saving ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Сохранение в shortcuts.vdf и загрузка обложек...</span>
+                        </>
+                      ) : (
+                        <>
+                          <FolderSync className="w-4 h-4" />
+                          <span>Добавить игру в Steam и установить обложки</span>
+                        </>
+                      )}
+                    </button>
+                  </form>
+
+                  {/* Right 5 columns: Balanced SteamGridDB Picker */}
+                  <div className="lg:col-span-5 bg-steam-nav/60 rounded-xl border border-steam-border/70 p-4 sm:p-5 flex flex-col justify-between gap-4 min-w-0">
+                    <div className="space-y-3">
+                      <div>
+                        <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                          <ImageIcon className="w-4 h-4 text-steam-cyan flex-shrink-0" />
+                          <span>Обложки SteamGridDB</span>
+                        </h4>
+                        <p className="text-xs text-slate-400 mt-1">
+                          Найдите игру по названию, чтобы привязать постер (600×900), баннер Hero и логотип.
+                        </p>
+                      </div>
+
+                      <div className="flex gap-2 min-w-0">
+                        <input
+                          type="text"
+                          value={gridSearchTerm}
+                          onChange={(e) => setGridSearchTerm(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              searchSteamGrid();
+                            }
+                          }}
+                          placeholder={appName || 'Название игры...'}
+                          className="flex-1 min-w-0 bg-steam-card text-slate-100 placeholder-slate-500 text-xs rounded-xl px-3 py-2 border border-steam-border focus:outline-none focus:border-steam-blue"
+                        />
+                        <button
+                          type="button"
+                          onClick={searchSteamGrid}
+                          disabled={searchingGrid}
+                          className="px-3 py-2 rounded-xl bg-steam-blue hover:bg-steam-blueHover text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer flex-shrink-0"
+                        >
+                          {searchingGrid ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                          <span>Найти</span>
+                        </button>
+                      </div>
+
+                      {gridSearchResults.length > 0 && (
+                        <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                          {gridSearchResults.map((g) => (
+                            <button
+                              key={g.id}
+                              type="button"
+                              onClick={() => selectGridGame(g.id)}
+                              className={`w-full text-left px-3 py-2 rounded-lg text-xs font-medium transition-colors flex items-center justify-between cursor-pointer ${
+                                selectedGameId === g.id
+                                  ? 'bg-steam-blue text-white'
+                                  : 'bg-steam-card text-slate-300 hover:bg-steam-cardHover'
+                              }`}
+                            >
+                              <span className="truncate">{g.name}</span>
+                              <ChevronRight className="w-3.5 h-3.5 flex-shrink-0" />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Preview / Balanced Placeholder */}
+                    {loadingAssets ? (
+                      <div className="flex-1 min-h-[150px] flex flex-col items-center justify-center text-xs text-slate-400 rounded-xl border border-steam-border/50 bg-slate-900/40 p-4">
+                        <Loader2 className="w-5 h-5 text-steam-blue animate-spin mb-2" />
+                        <span>Загрузка доступных артов...</span>
+                      </div>
+                    ) : selectedPoster ? (
+                      <div className="space-y-2.5 pt-2 border-t border-steam-border/60">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-slate-300">Выбранные обложки:</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedPoster(null);
+                              setSelectedHero(null);
+                              setSelectedLogo(null);
+                              setSelectedGameId(null);
+                            }}
+                            className="text-[11px] text-rose-400 hover:text-rose-300 cursor-pointer"
+                          >
+                            Сбросить
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5 items-start">
+                          <div className="aspect-[2/3] bg-slate-900 rounded-lg overflow-hidden border border-steam-border">
+                            <img src={selectedPoster} alt="Poster" className="w-full h-full object-cover" />
+                          </div>
+                          {selectedHero && (
+                            <div className="space-y-2">
+                              <div className="aspect-[16/9] bg-slate-900 rounded-lg overflow-hidden border border-steam-border">
+                                <img src={selectedHero} alt="Hero" className="w-full h-full object-cover" />
+                              </div>
+                              {selectedLogo && (
+                                <div className="aspect-[16/9] bg-slate-950 rounded-lg overflow-hidden border border-steam-border p-2 flex items-center justify-center">
+                                  <img src={selectedLogo} alt="Logo" className="max-w-full max-h-full object-contain" />
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex-1 min-h-[150px] rounded-xl border border-dashed border-steam-border/70 bg-slate-900/30 p-4 flex flex-col items-center justify-center text-center gap-2">
+                        <ImageIcon className="w-7 h-7 text-slate-600" />
+                        <p className="text-xs text-slate-400 max-w-xs">
+                          Введите название игры выше и нажмите «Найти», чтобы автоматически загрузить обложки из SteamGridDB.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Existing Non-Steam Shortcuts Section */}
-          <div className="bg-steam-card border border-steam-border/80 rounded-2xl p-6 shadow-xl">
-            <h3 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
-              <HardDrive className="w-5 h-5 text-slate-400" />
-              Текущие ярлыки в shortcuts.vdf ({shortcuts.length})
-            </h3>
+          <div className="bg-steam-card border border-steam-border/80 rounded-2xl p-4 sm:p-6 shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
+                <HardDrive className="w-5 h-5 text-steam-cyan flex-shrink-0" />
+                <span>Текущие ярлыки в shortcuts.vdf</span>
+                <span className="text-xs px-2 py-0.5 rounded-full bg-steam-cyan/15 text-steam-cyan font-mono font-bold">
+                  {shortcuts.length}
+                </span>
+              </h3>
+
+              <button
+                type="button"
+                onClick={loadShortcuts}
+                disabled={loadingShortcuts}
+                className="px-3 py-1.5 rounded-xl bg-steam-nav hover:bg-slate-800 text-slate-300 hover:text-white border border-steam-border text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingShortcuts ? 'animate-spin' : ''}`} />
+                <span>Обновить</span>
+              </button>
+            </div>
 
             {loadingShortcuts ? (
               <div className="py-12 text-center text-slate-400 text-sm">
@@ -1146,26 +1539,127 @@ export const SteamLibrary: React.FC = () => {
                 Чтение файла shortcuts.vdf...
               </div>
             ) : shortcuts.length === 0 ? (
-              <p className="text-sm text-slate-400 py-6 text-center">
-                Сторонние игры пока не найдены в файле shortcuts.vdf.{isAdmin ? ' Добавьте первую игру через форму выше!' : ''}
-              </p>
+              <div className="py-8 text-center space-y-3">
+                <p className="text-sm text-slate-400">
+                  Сторонние игры пока не найдены в файле shortcuts.vdf.
+                </p>
+                {!manualFormOpen && (
+                  <button
+                    type="button"
+                    onClick={() => setManualFormOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-steam-blue hover:bg-steam-blueHover text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Добавить первый ярлык</span>
+                  </button>
+                )}
+              </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm text-slate-300">
-                  <thead className="bg-steam-nav text-xs uppercase text-slate-400 font-semibold border-b border-steam-border">
-                    <tr>
-                      <th className="px-4 py-3">Название</th>
-                      <th className="px-4 py-3">Исполняемый файл</th>
-                      <th className="px-4 py-3">Параметры запуска</th>
-                      <th className="px-4 py-3">AppID</th>
-                      <th className="px-4 py-3 text-right">Действия</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-steam-border/50">
-                    {shortcuts.map((s, idx) => (
-                      <tr key={idx} className="hover:bg-steam-cardHover/40 transition-colors">
-                        <td className="px-4 py-3.5 font-semibold text-slate-100">
-                          <div className="flex items-center gap-2.5">
+              <>
+                {/* Desktop Table */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left text-sm text-slate-300">
+                    <thead className="bg-steam-nav text-xs uppercase text-slate-400 font-semibold border-b border-steam-border">
+                      <tr>
+                        <th className="px-4 py-3">Название</th>
+                        <th className="px-4 py-3">Proton</th>
+                        <th className="px-4 py-3">Параметры запуска</th>
+                        <th className="px-4 py-3">Исполняемый файл</th>
+                        <th className="px-4 py-3">AppID</th>
+                        <th className="px-4 py-3 text-right">Действия</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-steam-border/50">
+                      {shortcuts.map((s, idx) => {
+                        const protonId = s.compat_tool || defaultProton;
+                        const customProton = isCustomProton(protonId);
+                        return (
+                          <tr key={s.appid || idx} className="hover:bg-steam-cardHover/40 transition-colors">
+                            <td className="px-4 py-3.5 font-semibold text-slate-100">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {s.appid && (
+                                  <img
+                                    src={`/api/steam/grid-image/${s.appid}`}
+                                    alt={s.AppName}
+                                    className="w-12 h-6 rounded object-cover border border-steam-border/70 flex-shrink-0 bg-slate-900"
+                                    onError={(e) => {
+                                      (e.currentTarget as HTMLElement).style.display = 'none';
+                                    }}
+                                  />
+                                )}
+                                <span className="truncate max-w-[200px]" title={s.AppName}>{s.AppName}</span>
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                                  customProton
+                                    ? 'bg-purple-500/15 text-purple-300 border-purple-500/30'
+                                    : 'bg-steam-blue/15 text-steam-cyan border-steam-blue/30'
+                                }`}
+                                title={protonId}
+                              >
+                                <Cpu className="w-3 h-3 flex-shrink-0" />
+                                <span className="max-w-[150px] truncate">{getProtonDisplayName(protonId)}</span>
+                              </span>
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-xs text-slate-300 max-w-[220px]">
+                              {s.LaunchOptions ? (
+                                <span
+                                  className="inline-block max-w-full truncate px-2 py-0.5 rounded bg-slate-900/80 border border-steam-border/60 text-emerald-300"
+                                  title={s.LaunchOptions}
+                                >
+                                  {s.LaunchOptions}
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">—</span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-xs text-slate-400 max-w-[220px] truncate" title={s.Exe}>
+                              {s.Exe}
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-xs text-steam-accent whitespace-nowrap">
+                              {s.appid || '—'}
+                            </td>
+                            <td className="px-4 py-3.5 whitespace-nowrap text-right">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditShortcutModal(s)}
+                                  className="p-1.5 rounded-lg bg-steam-nav hover:bg-steam-blue/20 text-slate-300 hover:text-steam-cyan border border-steam-border hover:border-steam-blue/40 transition-colors cursor-pointer"
+                                  title="Редактировать параметры запуска и Proton"
+                                >
+                                  <Edit3 className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteShortcut(s)}
+                                  className="p-1.5 rounded-lg bg-steam-nav hover:bg-red-500/20 text-slate-400 hover:text-red-400 border border-steam-border hover:border-red-500/40 transition-colors cursor-pointer"
+                                  title="Удалить ярлык из Steam"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Mobile Cards */}
+                <div className="md:hidden space-y-3">
+                  {shortcuts.map((s, idx) => {
+                    const protonId = s.compat_tool || defaultProton;
+                    const customProton = isCustomProton(protonId);
+                    return (
+                      <div
+                        key={s.appid || idx}
+                        className="p-3.5 rounded-xl bg-steam-nav/70 border border-steam-border/70 space-y-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
                             {s.appid && (
                               <img
                                 src={`/api/steam/grid-image/${s.appid}`}
@@ -1176,33 +1670,61 @@ export const SteamLibrary: React.FC = () => {
                                 }}
                               />
                             )}
-                            <span>{s.AppName}</span>
+                            <div className="min-w-0">
+                              <div className="font-bold text-sm text-white truncate">{s.AppName}</div>
+                              <div className="text-[11px] font-mono text-steam-accent">
+                                AppID: {s.appid || '—'}
+                              </div>
+                            </div>
                           </div>
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-xs text-slate-400 max-w-xs truncate" title={s.Exe}>
-                          {s.Exe}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-xs text-slate-400">
-                          {s.LaunchOptions || '—'}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-xs text-steam-accent">
-                          {s.appid || '—'}
-                        </td>
-                        <td className="px-4 py-3.5 whitespace-nowrap text-right">
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteShortcut(s)}
-                            className="p-1.5 rounded-lg bg-steam-nav hover:bg-red-500/20 text-slate-400 hover:text-red-400 border border-steam-border transition-colors cursor-pointer"
-                            title="Удалить ярлык из Steam"
+
+                          <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => openEditShortcutModal(s)}
+                              className="p-1.5 rounded-lg bg-steam-card hover:bg-steam-blue/20 text-slate-300 hover:text-steam-cyan border border-steam-border transition-colors cursor-pointer"
+                              title="Редактировать ярлык"
+                            >
+                              <Edit3 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteShortcut(s)}
+                              className="p-1.5 rounded-lg bg-steam-card hover:bg-red-500/20 text-slate-400 hover:text-red-400 border border-steam-border transition-colors cursor-pointer"
+                              title="Удалить ярлык из Steam"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                              customProton
+                                ? 'bg-purple-500/15 text-purple-300 border-purple-500/30'
+                                : 'bg-steam-blue/15 text-steam-cyan border-steam-blue/30'
+                            }`}
                           >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                            <Cpu className="w-3 h-3" />
+                            <span>{getProtonDisplayName(protonId)}</span>
+                          </span>
+                        </div>
+
+                        <div className="font-mono text-[11px] text-slate-400 truncate" title={s.Exe}>
+                          {s.Exe}
+                        </div>
+
+                        {s.LaunchOptions && (
+                          <div className="font-mono text-[11px] text-emerald-300 bg-slate-900/80 px-2.5 py-1.5 rounded-lg border border-steam-border/50 break-all">
+                            {s.LaunchOptions}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
             )}
           </div>
         </div>
@@ -1241,13 +1763,13 @@ export const SteamLibrary: React.FC = () => {
               </button>
             </div>
 
-            <form onSubmit={handleSmartAddSubmit} className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-4">
+            <form onSubmit={handleSmartAddSubmit} className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-4">
               {/* Game Name */}
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                   Название игры (в интерфейсе Steam) *
                 </label>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 min-w-0">
                   <input
                     type="text"
                     value={modalAppName}
@@ -1260,7 +1782,7 @@ export const SteamLibrary: React.FC = () => {
                     }}
                     placeholder="Например: Dead Space (2023)"
                     required
-                    className="flex-1 bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                    className="flex-1 min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
                   />
                   {modalAppName.trim() && (
                     <button
@@ -1271,23 +1793,23 @@ export const SteamLibrary: React.FC = () => {
                       title="Найти обложки для этого названия"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${loadingModalArtworks ? 'animate-spin' : ''}`} />
-                      <span>Обложки</span>
+                      <span className="hidden xs:inline sm:inline">Обложки</span>
                     </button>
                   )}
                 </div>
               </div>
 
               {/* Game Directory & Scanner */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-semibold text-slate-300">
+              <div className="min-w-0">
+                <div className="flex items-center justify-between gap-2 mb-1.5 min-w-0">
+                  <label className="block text-xs font-semibold text-slate-300 truncate">
                     Каталог с файлами игры *
                   </label>
                   <button
                     type="button"
                     onClick={() => scanExecutablesForPath(modalGamePath)}
                     disabled={scanningExes || !modalGamePath.trim()}
-                    className="text-[11px] font-semibold text-steam-cyan hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    className="text-[11px] font-semibold text-steam-cyan hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50 flex-shrink-0 whitespace-nowrap"
                   >
                     <RefreshCw className={`w-3 h-3 ${scanningExes ? 'animate-spin' : ''}`} />
                     <span>Сканировать .exe</span>
@@ -1302,40 +1824,40 @@ export const SteamLibrary: React.FC = () => {
                   }}
                   placeholder="/mnt/game_data/Games/GodOfWar"
                   required
-                  className="w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                  className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
                 />
               </div>
 
               {/* Detected Executables */}
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                   Исполняемый файл запуска (.exe / .sh) *
                 </label>
                 {scanningExes ? (
-                  <div className="p-3 rounded-xl bg-steam-nav border border-steam-border text-xs text-slate-400 flex items-center gap-2">
-                    <Loader2 className="w-4 h-4 text-steam-cyan animate-spin" />
+                  <div className="p-3 rounded-xl bg-steam-nav border border-steam-border text-xs text-slate-400 flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-4 h-4 text-steam-cyan animate-spin flex-shrink-0" />
                     <span>Поиск исполняемых файлов (.exe / .sh) в каталоге игры...</span>
                   </div>
                 ) : detectedExes.length > 0 && !showManualExeInput ? (
-                  <div className="space-y-2">
-                    <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 overflow-hidden">
+                  <div className="space-y-2 min-w-0">
+                    <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2 min-w-0">
+                      <div className="flex items-center gap-2 overflow-hidden min-w-0">
                         <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
                         <span className="text-xs font-medium text-emerald-300 truncate font-mono">
                           {modalSelectedExe.split('/').pop() || modalSelectedExe}
                         </span>
                       </div>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 flex-shrink-0">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 flex-shrink-0 whitespace-nowrap">
                         Автоопределен
                       </span>
                     </div>
 
                     {detectedExes.length > 1 && (
-                      <div>
+                      <div className="min-w-0">
                         <select
                           value={modalSelectedExe}
                           onChange={(e) => setModalSelectedExe(e.target.value)}
-                          className="w-full bg-steam-nav text-slate-200 text-xs rounded-xl px-3 py-2 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                          className="w-full min-w-0 max-w-full bg-steam-nav text-slate-200 text-xs rounded-xl px-3 py-2 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
                         >
                           {detectedExes.map((exe, idx) => (
                             <option key={idx} value={exe.displayPath}>
@@ -1357,14 +1879,14 @@ export const SteamLibrary: React.FC = () => {
                     </div>
                   </div>
                 ) : (
-                  <div>
+                  <div className="min-w-0">
                     <input
                       type="text"
                       value={modalSelectedExe}
                       onChange={(e) => setModalSelectedExe(e.target.value)}
                       placeholder="/mnt/game_data/Games/GodOfWar/GoW.exe"
                       required
-                      className="w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                      className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
                     />
                     {detectedExes.length > 0 && (
                       <div className="flex justify-end mt-1">
@@ -1382,26 +1904,21 @@ export const SteamLibrary: React.FC = () => {
               </div>
 
               {/* Compatibility Tool (Proton) & Launch Options */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
+                <div className="min-w-0">
                   <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                     Совместимость Proton
                   </label>
                   <select
                     value={modalCompatTool}
                     onChange={(e) => setModalCompatTool(e.target.value)}
-                    className="w-full bg-steam-nav text-slate-100 text-xs rounded-xl px-3 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                    className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 text-xs rounded-xl px-3 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
                   >
-                    <option value="proton_experimental">Proton Experimental (По умолчанию)</option>
-                    <option value="GE-Proton9-20">GE-Proton9-20 (Custom GE)</option>
-                    <option value="proton_9">Proton 9.0</option>
-                    <option value="proton_8">Proton 8.0</option>
-                    <option value="proton_hotfix">Proton Hotfix</option>
-                    <option value="Wine-GE-latest">Wine-GE</option>
+                    {renderProtonSelectOptions(modalCompatTool)}
                   </select>
                 </div>
 
-                <div>
+                <div className="min-w-0">
                   <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                     Параметры запуска
                   </label>
@@ -1410,27 +1927,36 @@ export const SteamLibrary: React.FC = () => {
                     value={modalLaunchOptions}
                     onChange={(e) => setModalLaunchOptions(e.target.value)}
                     placeholder="Опционально (по умолчанию пусто)"
-                    className="w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-xs rounded-xl px-3 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                    className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-xs rounded-xl px-3 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
                   />
                 </div>
               </div>
 
+              {/* Quick launch presets */}
+              <div className="min-w-0 -mt-1">
+                <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                  <Terminal className="w-3 h-3 text-steam-cyan flex-shrink-0" />
+                  <span>Быстрые пресеты параметров запуска:</span>
+                </div>
+                {renderLaunchPresetsBar(modalLaunchOptions, setModalLaunchOptions)}
+              </div>
+
               {/* Artwork auto-download toggle & Interactive Visual Selector */}
-              <div className="p-3.5 rounded-xl bg-steam-nav border border-steam-border space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <div className="p-3 sm:p-3.5 rounded-xl bg-steam-nav border border-steam-border space-y-3 min-w-0 max-w-full">
+                <div className="flex items-start justify-between gap-2.5 min-w-0">
+                  <label className="flex items-start gap-2.5 cursor-pointer select-none min-w-0 flex-1">
                     <input
                       type="checkbox"
                       checked={modalInstallArtwork}
                       onChange={(e) => setModalInstallArtwork(e.target.checked)}
-                      className="mt-0.5 rounded border-steam-border text-steam-blue focus:ring-0 cursor-pointer"
+                      className="mt-0.5 rounded border-steam-border text-steam-blue focus:ring-0 cursor-pointer flex-shrink-0"
                     />
-                    <div>
-                      <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
-                        <ImageIcon className="w-3.5 h-3.5 text-steam-cyan" />
+                    <div className="min-w-0">
+                      <span className="text-xs font-bold text-slate-100 leading-snug block">
+                        <ImageIcon className="w-3.5 h-3.5 text-steam-cyan inline-block mr-1.5 align-text-bottom flex-shrink-0" />
                         Установить и настроить обложки для Steam
                       </span>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
+                      <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
                         Постер (600×900), баннер (460×215), фоновый арт Hero (1920×620) и логотип в папку grid Steam.
                       </p>
                     </div>
@@ -1441,7 +1967,7 @@ export const SteamLibrary: React.FC = () => {
                       type="button"
                       onClick={() => loadArtworkCandidates(artworkSearchQuery || modalAppName, modalGame?.appId)}
                       disabled={loadingModalArtworks || (!artworkSearchQuery.trim() && !modalAppName.trim())}
-                      className="text-xs px-2.5 py-1 rounded-lg bg-steam-blue/20 text-steam-cyan border border-steam-blue/30 hover:bg-steam-blue/30 flex items-center gap-1.5 flex-shrink-0 cursor-pointer disabled:opacity-50"
+                      className="text-xs px-2.5 py-1 rounded-lg bg-steam-blue/20 text-steam-cyan border border-steam-blue/30 hover:bg-steam-blue/30 flex items-center gap-1.5 flex-shrink-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
                       <RefreshCw className={`w-3 h-3 ${loadingModalArtworks ? 'animate-spin' : ''}`} />
                       <span>{loadingModalArtworks ? 'Поиск...' : 'Обновить'}</span>
@@ -1450,10 +1976,10 @@ export const SteamLibrary: React.FC = () => {
                 </div>
 
                 {modalInstallArtwork && (
-                  <div className="pt-2 border-t border-slate-700/50 space-y-3">
+                  <div className="pt-2 border-t border-slate-700/50 space-y-3 min-w-0">
                     {/* Search query override */}
-                    <div className="flex items-center gap-2">
-                      <div className="relative flex-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="relative flex-1 min-w-0">
                         <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                         <input
                           type="text"
@@ -1466,14 +1992,14 @@ export const SteamLibrary: React.FC = () => {
                             }
                           }}
                           placeholder="Поисковый запрос для обложек (например: LEGO Batman)..."
-                          className="w-full bg-slate-900/80 text-slate-200 placeholder-slate-500 text-xs rounded-lg pl-8 pr-3 py-1.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                          className="w-full min-w-0 max-w-full bg-slate-900/80 text-slate-200 placeholder-slate-500 text-xs rounded-lg pl-8 pr-3 py-1.5 border border-steam-border focus:outline-none focus:border-steam-blue"
                         />
                       </div>
                       <button
                         type="button"
                         onClick={() => loadArtworkCandidates(artworkSearchQuery, modalGame?.appId)}
                         disabled={loadingModalArtworks || !artworkSearchQuery.trim()}
-                        className="px-3 py-1.5 text-xs font-medium rounded-lg bg-steam-blue hover:bg-blue-600 text-white flex items-center gap-1 cursor-pointer disabled:opacity-50 flex-shrink-0"
+                        className="px-3 py-1.5 text-xs font-medium rounded-lg bg-steam-blue hover:bg-blue-600 text-white flex items-center gap-1 cursor-pointer disabled:opacity-50 flex-shrink-0 whitespace-nowrap"
                       >
                         {loadingModalArtworks ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
                         <span>Найти</span>
@@ -1481,298 +2007,152 @@ export const SteamLibrary: React.FC = () => {
                     </div>
 
                     {/* Category tabs */}
-                    <div className="flex items-center gap-1 p-1 bg-slate-900/80 rounded-xl border border-steam-border text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setModalArtworkTab('poster')}
-                        className={`flex-1 py-1.5 px-2 rounded-lg font-medium transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer ${
-                          modalArtworkTab === 'poster'
-                            ? 'bg-steam-blue text-white shadow-sm'
-                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-                        }`}
-                      >
-                        <span>Постер</span>
-                        {modalArtworks.posters.length > 0 && (
-                          <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${modalArtworkTab === 'poster' ? 'bg-white/20' : 'bg-slate-800 text-slate-300'}`}>
-                            {modalArtworks.posters.length}
-                          </span>
-                        )}
-                        {selectedModalPoster && <Check className="w-3 h-3 text-emerald-400" />}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setModalArtworkTab('banner')}
-                        className={`flex-1 py-1.5 px-2 rounded-lg font-medium transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer ${
-                          modalArtworkTab === 'banner'
-                            ? 'bg-steam-blue text-white shadow-sm'
-                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-                        }`}
-                      >
-                        <span>Баннер</span>
-                        {modalArtworks.banners.length > 0 && (
-                          <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${modalArtworkTab === 'banner' ? 'bg-white/20' : 'bg-slate-800 text-slate-300'}`}>
-                            {modalArtworks.banners.length}
-                          </span>
-                        )}
-                        {selectedModalBanner && <Check className="w-3 h-3 text-emerald-400" />}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setModalArtworkTab('hero')}
-                        className={`flex-1 py-1.5 px-2 rounded-lg font-medium transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer ${
-                          modalArtworkTab === 'hero'
-                            ? 'bg-steam-blue text-white shadow-sm'
-                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-                        }`}
-                      >
-                        <span>Hero</span>
-                        {modalArtworks.heroes.length > 0 && (
-                          <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${modalArtworkTab === 'hero' ? 'bg-white/20' : 'bg-slate-800 text-slate-300'}`}>
-                            {modalArtworks.heroes.length}
-                          </span>
-                        )}
-                        {selectedModalHero && <Check className="w-3 h-3 text-emerald-400" />}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setModalArtworkTab('logo')}
-                        className={`flex-1 py-1.5 px-2 rounded-lg font-medium transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer ${
-                          modalArtworkTab === 'logo'
-                            ? 'bg-steam-blue text-white shadow-sm'
-                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-                        }`}
-                      >
-                        <span>Лого</span>
-                        {modalArtworks.logos.length > 0 && (
-                          <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${modalArtworkTab === 'logo' ? 'bg-white/20' : 'bg-slate-800 text-slate-300'}`}>
-                            {modalArtworks.logos.length}
-                          </span>
-                        )}
-                        {selectedModalLogo && <Check className="w-3 h-3 text-emerald-400" />}
-                      </button>
+                    <div className="grid grid-cols-2 sm:flex sm:items-center gap-1 p-1 bg-slate-900/80 rounded-xl border border-steam-border text-xs min-w-0">
+                      {([
+                        { key: 'poster', label: 'Постер', count: visiblePosters.length, selected: selectedModalPoster },
+                        { key: 'banner', label: 'Баннер', count: visibleBanners.length, selected: selectedModalBanner },
+                        { key: 'hero', label: 'Hero', count: visibleHeroes.length, selected: selectedModalHero },
+                        { key: 'logo', label: 'Лого', count: visibleLogos.length, selected: selectedModalLogo },
+                      ] as const).map((tab) => (
+                        <button
+                          key={tab.key}
+                          type="button"
+                          onClick={() => setModalArtworkTab(tab.key)}
+                          className={`sm:flex-1 min-w-0 py-1.5 px-2 rounded-lg font-medium transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer ${
+                            modalArtworkTab === tab.key
+                              ? 'bg-steam-blue text-white shadow-sm'
+                              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+                          }`}
+                        >
+                          <span className="truncate">{tab.label}</span>
+                          {tab.count > 0 && (
+                            <span className={`text-[10px] px-1.5 py-0.2 rounded-full flex-shrink-0 ${modalArtworkTab === tab.key ? 'bg-white/20' : 'bg-slate-800 text-slate-300'}`}>
+                              {tab.count}
+                            </span>
+                          )}
+                          {tab.selected && <Check className="w-3 h-3 text-emerald-400 flex-shrink-0" />}
+                        </button>
+                      ))}
                     </div>
 
                     {/* Gallery View */}
-                    <div className="min-h-[140px] max-h-56 overflow-y-auto p-1.5 rounded-xl bg-slate-900/60 border border-steam-border/60">
+                    <div className="min-h-[140px] max-h-56 overflow-y-auto overflow-x-hidden p-1.5 rounded-xl bg-slate-900/60 border border-steam-border/60 min-w-0 max-w-full">
                       {loadingModalArtworks ? (
                         <div className="h-32 flex flex-col items-center justify-center gap-2 text-slate-400 text-xs">
                           <Loader2 className="w-5 h-5 text-steam-cyan animate-spin" />
                           <span>Поиск и загрузка обложек из Steam CDN / SteamGridDB...</span>
                         </div>
                       ) : (
-                        <>
-                          {modalArtworkTab === 'poster' && (
-                            modalArtworks.posters.length === 0 ? (
-                              <div className="h-28 flex flex-col items-center justify-center text-slate-500 text-xs text-center p-3">
-                                <span>Постеры не найдены. Попробуйте изменить поисковый запрос выше.</span>
-                              </div>
-                            ) : (
-                              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5 p-1">
-                                {modalArtworks.posters.map((item) => {
-                                  const isSelected = selectedModalPoster === item.url;
-                                  return (
-                                    <div
-                                      key={item.id}
-                                      onClick={() => setSelectedModalPoster(isSelected ? null : item.url)}
-                                      className={`group relative rounded-lg overflow-hidden border-2 transition-all cursor-pointer aspect-[2/3] bg-slate-950 ${
-                                        isSelected
-                                          ? 'border-steam-cyan ring-2 ring-steam-cyan/50 shadow-md shadow-cyan-500/30'
-                                          : 'border-transparent hover:border-slate-500 opacity-80 hover:opacity-100'
-                                      }`}
-                                    >
-                                      <img
-                                        src={item.thumb}
-                                        alt="Poster"
-                                        className="w-full h-full object-cover"
-                                        onError={(e) => {
-                                          (e.target as HTMLElement).style.display = 'none';
-                                        }}
-                                      />
-                                      <span
-                                        className={`absolute top-1 left-1 text-[9px] px-1 py-0.2 rounded font-semibold uppercase ${
-                                          item.source === 'steam'
-                                            ? 'bg-steam-blue text-white'
-                                            : 'bg-amber-600/90 text-white'
-                                        }`}
-                                      >
-                                        {item.source === 'steam' ? 'Steam' : 'SGDB'}
-                                      </span>
-                                      {isSelected && (
-                                        <div className="absolute top-1 right-1 w-5 h-5 rounded-full bg-steam-cyan text-slate-950 flex items-center justify-center shadow">
-                                          <Check className="w-3.5 h-3.5 stroke-[3]" />
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )
-                          )}
+                        (() => {
+                          const galleryConfig = {
+                            poster: {
+                              items: visiblePosters,
+                              selectedUrl: selectedModalPoster,
+                              onSelect: setSelectedModalPoster,
+                              emptyText: 'Постеры не найдены. Попробуйте изменить поисковый запрос выше.',
+                              gridClass: 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2.5 p-1',
+                              cardClass: 'aspect-[2/3] bg-slate-950',
+                              imgClass: 'w-full h-full object-cover',
+                              alt: 'Poster',
+                            },
+                            banner: {
+                              items: visibleBanners,
+                              selectedUrl: selectedModalBanner,
+                              onSelect: setSelectedModalBanner,
+                              emptyText: 'Баннеры не найдены. Попробуйте изменить поисковый запрос выше.',
+                              gridClass: 'grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-1',
+                              cardClass: 'aspect-[460/215] bg-slate-950',
+                              imgClass: 'w-full h-full object-cover',
+                              alt: 'Banner',
+                            },
+                            hero: {
+                              items: visibleHeroes,
+                              selectedUrl: selectedModalHero,
+                              onSelect: setSelectedModalHero,
+                              emptyText: 'Фоны Hero не найдены. Попробуйте изменить поисковый запрос выше.',
+                              gridClass: 'grid grid-cols-2 gap-2.5 p-1',
+                              cardClass: 'aspect-[16/9] bg-slate-950',
+                              imgClass: 'w-full h-full object-cover',
+                              alt: 'Hero',
+                            },
+                            logo: {
+                              items: visibleLogos,
+                              selectedUrl: selectedModalLogo,
+                              onSelect: setSelectedModalLogo,
+                              emptyText: 'Логотипы не найдены. Попробуйте изменить поисковый запрос выше.',
+                              gridClass: 'grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-1',
+                              cardClass: 'aspect-[16/9] bg-slate-950/80 p-2 flex items-center justify-center',
+                              imgClass: 'max-w-full max-h-full object-contain',
+                              alt: 'Logo',
+                            },
+                          }[modalArtworkTab];
 
-                          {modalArtworkTab === 'banner' && (
-                            modalArtworks.banners.length === 0 ? (
+                          if (galleryConfig.items.length === 0) {
+                            return (
                               <div className="h-28 flex flex-col items-center justify-center text-slate-500 text-xs text-center p-3">
-                                <span>Баннеры не найдены. Попробуйте изменить поисковый запрос выше.</span>
+                                <span>{galleryConfig.emptyText}</span>
                               </div>
-                            ) : (
-                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-1">
-                                {modalArtworks.banners.map((item) => {
-                                  const isSelected = selectedModalBanner === item.url;
-                                  return (
-                                    <div
-                                      key={item.id}
-                                      onClick={() => setSelectedModalBanner(isSelected ? null : item.url)}
-                                      className={`group relative rounded-lg overflow-hidden border-2 transition-all cursor-pointer aspect-[460/215] bg-slate-950 ${
-                                        isSelected
-                                          ? 'border-steam-cyan ring-2 ring-steam-cyan/50 shadow-md shadow-cyan-500/30'
-                                          : 'border-transparent hover:border-slate-500 opacity-80 hover:opacity-100'
-                                      }`}
-                                    >
-                                      <img
-                                        src={item.thumb}
-                                        alt="Banner"
-                                        className="w-full h-full object-cover"
-                                        onError={(e) => {
-                                          (e.target as HTMLElement).style.display = 'none';
-                                        }}
-                                      />
-                                      <span
-                                        className={`absolute top-1 left-1 text-[9px] px-1 py-0.2 rounded font-semibold uppercase ${
-                                          item.source === 'steam'
-                                            ? 'bg-steam-blue text-white'
-                                            : 'bg-amber-600/90 text-white'
-                                        }`}
-                                      >
-                                        {item.source === 'steam' ? 'Steam' : 'SGDB'}
-                                      </span>
-                                      {isSelected && (
-                                        <div className="absolute top-1 right-1 w-5 h-5 rounded-full bg-steam-cyan text-slate-950 flex items-center justify-center shadow">
-                                          <Check className="w-3.5 h-3.5 stroke-[3]" />
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )
-                          )}
+                            );
+                          }
 
-                          {modalArtworkTab === 'hero' && (
-                            modalArtworks.heroes.length === 0 ? (
-                              <div className="h-28 flex flex-col items-center justify-center text-slate-500 text-xs text-center p-3">
-                                <span>Фоны Hero не найдены. Попробуйте изменить поисковый запрос выше.</span>
-                              </div>
-                            ) : (
-                              <div className="grid grid-cols-2 gap-2.5 p-1">
-                                {modalArtworks.heroes.map((item) => {
-                                  const isSelected = selectedModalHero === item.url;
-                                  return (
-                                    <div
-                                      key={item.id}
-                                      onClick={() => setSelectedModalHero(isSelected ? null : item.url)}
-                                      className={`group relative rounded-lg overflow-hidden border-2 transition-all cursor-pointer aspect-[16/9] bg-slate-950 ${
-                                        isSelected
-                                          ? 'border-steam-cyan ring-2 ring-steam-cyan/50 shadow-md shadow-cyan-500/30'
-                                          : 'border-transparent hover:border-slate-500 opacity-80 hover:opacity-100'
+                          return (
+                            <div className={galleryConfig.gridClass}>
+                              {galleryConfig.items.map((item) => {
+                                const isSelected = galleryConfig.selectedUrl === item.url;
+                                return (
+                                  <div
+                                    key={item.id}
+                                    data-artwork-card
+                                    onClick={() => galleryConfig.onSelect(isSelected ? null : item.url)}
+                                    className={`group relative rounded-lg overflow-hidden border-2 transition-all cursor-pointer min-w-0 max-w-full ${galleryConfig.cardClass} ${
+                                      isSelected
+                                        ? 'border-steam-cyan ring-2 ring-steam-cyan/50 shadow-md shadow-cyan-500/30'
+                                        : 'border-transparent hover:border-slate-500 opacity-85 hover:opacity-100'
+                                    }`}
+                                  >
+                                    <img
+                                      src={item.thumb}
+                                      alt={galleryConfig.alt}
+                                      className={galleryConfig.imgClass}
+                                      onError={() => markArtUrlFailed(item.thumb, modalArtworkTab, item.url)}
+                                    />
+                                    <span
+                                      className={`absolute top-1 left-1 text-[9px] px-1 py-0.2 rounded font-semibold uppercase ${
+                                        item.source === 'steam'
+                                          ? 'bg-steam-blue text-white'
+                                          : 'bg-amber-600/90 text-white'
                                       }`}
                                     >
-                                      <img
-                                        src={item.thumb}
-                                        alt="Hero"
-                                        className="w-full h-full object-cover"
-                                        onError={(e) => {
-                                          (e.target as HTMLElement).style.display = 'none';
-                                        }}
-                                      />
-                                      <span
-                                        className={`absolute top-1 left-1 text-[9px] px-1 py-0.2 rounded font-semibold uppercase ${
-                                          item.source === 'steam'
-                                            ? 'bg-steam-blue text-white'
-                                            : 'bg-amber-600/90 text-white'
-                                        }`}
-                                      >
-                                        {item.source === 'steam' ? 'Steam' : 'SGDB'}
-                                      </span>
-                                      {isSelected && (
-                                        <div className="absolute top-1 right-1 w-5 h-5 rounded-full bg-steam-cyan text-slate-950 flex items-center justify-center shadow">
-                                          <Check className="w-3.5 h-3.5 stroke-[3]" />
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )
-                          )}
-
-                          {modalArtworkTab === 'logo' && (
-                            modalArtworks.logos.length === 0 ? (
-                              <div className="h-28 flex flex-col items-center justify-center text-slate-500 text-xs text-center p-3">
-                                <span>Логотипы не найдены. Попробуйте изменить поисковый запрос выше.</span>
-                              </div>
-                            ) : (
-                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-1">
-                                {modalArtworks.logos.map((item) => {
-                                  const isSelected = selectedModalLogo === item.url;
-                                  return (
-                                    <div
-                                      key={item.id}
-                                      onClick={() => setSelectedModalLogo(isSelected ? null : item.url)}
-                                      className={`group relative rounded-lg overflow-hidden border-2 transition-all cursor-pointer aspect-[16/9] bg-slate-950/80 p-2 flex items-center justify-center ${
-                                        isSelected
-                                          ? 'border-steam-cyan ring-2 ring-steam-cyan/50 shadow-md shadow-cyan-500/30'
-                                          : 'border-transparent hover:border-slate-500 opacity-80 hover:opacity-100'
-                                      }`}
-                                    >
-                                      <img
-                                        src={item.thumb}
-                                        alt="Logo"
-                                        className="max-w-full max-h-full object-contain"
-                                        onError={(e) => {
-                                          (e.target as HTMLElement).style.display = 'none';
-                                        }}
-                                      />
-                                      <span
-                                        className={`absolute top-1 left-1 text-[9px] px-1 py-0.2 rounded font-semibold uppercase ${
-                                          item.source === 'steam'
-                                            ? 'bg-steam-blue text-white'
-                                            : 'bg-amber-600/90 text-white'
-                                        }`}
-                                      >
-                                        {item.source === 'steam' ? 'Steam' : 'SGDB'}
-                                      </span>
-                                      {isSelected && (
-                                        <div className="absolute top-1 right-1 w-5 h-5 rounded-full bg-steam-cyan text-slate-950 flex items-center justify-center shadow">
-                                          <Check className="w-3.5 h-3.5 stroke-[3]" />
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )
-                          )}
-                        </>
+                                      {item.source === 'steam' ? 'Steam' : 'SGDB'}
+                                    </span>
+                                    {isSelected && (
+                                      <div className="absolute top-1 right-1 w-5 h-5 rounded-full bg-steam-cyan text-slate-950 flex items-center justify-center shadow">
+                                        <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()
                       )}
                     </div>
 
                     {/* Active Selected Artworks Summary Strip */}
-                    <div className="flex items-center justify-between text-[11px] text-slate-400 bg-slate-900/40 px-2.5 py-1.5 rounded-lg border border-steam-border/50">
-                      <div className="flex items-center gap-3 overflow-hidden">
-                        <span className="font-semibold text-slate-300">Выбрано:</span>
-                        <span className={selectedModalPoster ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 bg-slate-900/40 px-2.5 py-2 rounded-lg border border-steam-border/50 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="font-semibold text-slate-300 mr-0.5">Выбрано:</span>
+                        <span className={`px-2 py-0.5 rounded bg-slate-800/80 text-[10px] ${selectedModalPoster ? 'text-emerald-400 font-medium' : 'text-slate-500'}`}>
                           Постер {selectedModalPoster ? '✓' : '—'}
                         </span>
-                        <span className={selectedModalBanner ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
+                        <span className={`px-2 py-0.5 rounded bg-slate-800/80 text-[10px] ${selectedModalBanner ? 'text-emerald-400 font-medium' : 'text-slate-500'}`}>
                           Баннер {selectedModalBanner ? '✓' : '—'}
                         </span>
-                        <span className={selectedModalHero ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
+                        <span className={`px-2 py-0.5 rounded bg-slate-800/80 text-[10px] ${selectedModalHero ? 'text-emerald-400 font-medium' : 'text-slate-500'}`}>
                           Hero {selectedModalHero ? '✓' : '—'}
                         </span>
-                        <span className={selectedModalLogo ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
+                        <span className={`px-2 py-0.5 rounded bg-slate-800/80 text-[10px] ${selectedModalLogo ? 'text-emerald-400 font-medium' : 'text-slate-500'}`}>
                           Лого {selectedModalLogo ? '✓' : '—'}
                         </span>
                       </div>
@@ -1785,7 +2165,7 @@ export const SteamLibrary: React.FC = () => {
                             setSelectedModalHero(null);
                             setSelectedModalLogo(null);
                           }}
-                          className="text-[10px] text-rose-400 hover:text-rose-300 cursor-pointer"
+                          className="text-[10px] text-rose-400 hover:text-rose-300 cursor-pointer whitespace-nowrap flex-shrink-0"
                         >
                           Сбросить все
                         </button>
@@ -1796,9 +2176,9 @@ export const SteamLibrary: React.FC = () => {
               </div>
 
               {/* Hint */}
-              <div className="p-2.5 rounded-xl bg-steam-blue/10 border border-steam-blue/20 text-[11px] text-slate-300 flex items-start gap-2">
+              <div className="p-2.5 rounded-xl bg-steam-blue/10 border border-steam-blue/20 text-[11px] text-slate-300 flex items-start gap-2 min-w-0">
                 <Info className="w-4 h-4 text-steam-cyan flex-shrink-0 mt-0.5" />
-                <span>
+                <span className="min-w-0">
                   После добавления перезапустите клиент Steam или переключитесь в Game Mode, чтобы новая игра появилась в вашей библиотеке.
                 </span>
               </div>
@@ -1826,6 +2206,156 @@ export const SteamLibrary: React.FC = () => {
                     <>
                       <Gamepad2 className="w-4 h-4" />
                       <span>Добавить в Steam и применить обложки</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Edit Existing Shortcut Modal */}
+      {editTarget && typeof document !== 'undefined' && createPortal(
+        <div
+          onClick={() => !savingEdit && setEditTarget(null)}
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 bg-black/85 backdrop-blur-md animate-in fade-in duration-200"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl max-h-[92vh] flex flex-col my-auto bg-steam-card border border-steam-border/90 rounded-2xl shadow-2xl relative text-left overflow-hidden"
+          >
+            {/* Header */}
+            <div className="p-5 sm:p-6 pb-3 border-b border-steam-border/60 flex items-center justify-between flex-shrink-0">
+              <div className="flex items-center gap-3 pr-4 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-steam-blue to-purple-500 flex items-center justify-center text-white shadow-md shadow-blue-500/25 flex-shrink-0">
+                  <Edit3 className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-base sm:text-lg font-bold text-white tracking-tight truncate">
+                    Редактирование ярлыка Steam
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5 font-mono truncate">
+                    AppID: {editTarget.appid || '—'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditTarget(null)}
+                disabled={savingEdit}
+                className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveShortcutEdit} className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-4">
+              <div className="min-w-0">
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Название игры (AppName) *
+                </label>
+                <input
+                  type="text"
+                  value={editAppName}
+                  onChange={(e) => setEditAppName(e.target.value)}
+                  placeholder="Название игры в Steam"
+                  required
+                  className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                />
+              </div>
+
+              <div className="min-w-0">
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Параметры запуска (Launch Options)
+                </label>
+                <input
+                  type="text"
+                  value={editLaunchOptions}
+                  onChange={(e) => setEditLaunchOptions(e.target.value)}
+                  placeholder="Например: MANGOHUD=1 gamemoderun %command%"
+                  className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-xs sm:text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                />
+                <div className="mt-1.5">
+                  <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                    <Terminal className="w-3 h-3 text-steam-cyan flex-shrink-0" />
+                    <span>Быстрые пресеты параметров запуска:</span>
+                  </div>
+                  {renderLaunchPresetsBar(editLaunchOptions, setEditLaunchOptions)}
+                </div>
+              </div>
+
+              <div className="min-w-0">
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Версия Proton
+                </label>
+                <select
+                  value={editCompatTool}
+                  onChange={(e) => setEditCompatTool(e.target.value)}
+                  className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 text-sm rounded-xl px-3.5 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
+                >
+                  {renderProtonSelectOptions(editCompatTool)}
+                </select>
+              </div>
+
+              <div className="min-w-0">
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Исполняемый файл (Exe) *
+                </label>
+                <input
+                  type="text"
+                  value={editExe}
+                  onChange={(e) => setEditExe(e.target.value)}
+                  placeholder="/mnt/game_data/Games/Game/game.exe"
+                  required
+                  className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-xs sm:text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                />
+              </div>
+
+              <div className="min-w-0">
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Рабочая папка (StartDir)
+                </label>
+                <input
+                  type="text"
+                  value={editStartDir}
+                  onChange={(e) => setEditStartDir(e.target.value)}
+                  placeholder="/mnt/game_data/Games/Game"
+                  className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 placeholder-slate-500 text-xs sm:text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue font-mono"
+                />
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-steam-blue/10 border border-steam-blue/20 text-[11px] text-slate-300 flex items-start gap-2 min-w-0">
+                <Info className="w-4 h-4 text-steam-cyan flex-shrink-0 mt-0.5" />
+                <span className="min-w-0">
+                  Обновление сохранит существующий AppID и обложки. После сохранения нажмите «Применить в SteamOS» или перезапустите Steam.
+                </span>
+              </div>
+
+              <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center sm:justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditTarget(null)}
+                  disabled={savingEdit}
+                  className="w-full sm:w-auto px-4 py-2.5 rounded-xl text-xs font-medium text-slate-300 bg-steam-nav hover:bg-steam-cardHover text-center cursor-pointer disabled:opacity-50"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEdit || !editAppName.trim() || !editExe.trim()}
+                  className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-steam-blue to-steam-cyan hover:from-blue-500 hover:to-cyan-400 shadow-lg shadow-cyan-500/20 disabled:opacity-50 text-center flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {savingEdit ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Сохранение...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Check className="w-4 h-4" />
+                      <span>Сохранить изменения</span>
                     </>
                   )}
                 </button>
