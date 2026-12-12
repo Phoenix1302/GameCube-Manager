@@ -1395,54 +1395,57 @@ export const SteamLibrary: React.FC = () => {
         )}
 
         {/* Row 3: Default Proton Selector & Rescan Bar */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-steam-card/80 border border-steam-border/70 shadow-sm">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-purple-500/15 border border-purple-500/30 flex items-center justify-center flex-shrink-0">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 p-3.5 sm:p-4 rounded-2xl bg-steam-card/80 border border-steam-border/70 shadow-sm">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-purple-500/15 border border-purple-500/30 flex items-center justify-center flex-shrink-0 mt-0.5 sm:mt-0">
               <Cpu className="w-4 h-4 text-purple-300" />
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
                 <span>Proton по умолчанию</span>
                 {protonVersions.length > 0 && (
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-steam-border/60">
+                  <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-md bg-slate-800/90 text-slate-300 border border-steam-border/60">
                     {protonVersions.length} верс.
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-slate-400 truncate">
-                Используется при создании новых ярлыков (включая GE-Proton из compatibilitytools.d)
+              <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                Для новых ярлыков (включая GE-Proton и compatibilitytools.d)
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto min-w-0">
-            <div className="relative flex-1 min-w-[190px] sm:w-60 sm:flex-initial">
-              <select
-                value={defaultProton}
-                onChange={(e) => handleDefaultProtonChange(e.target.value)}
-                disabled={savingDefaultProton || loadingProtons}
-                className="w-full min-w-0 max-w-full bg-steam-nav text-slate-100 text-xs font-medium rounded-xl px-3 py-2 border border-steam-border focus:outline-none focus:border-steam-accent disabled:opacity-60 cursor-pointer"
-                aria-label="Версия Proton по умолчанию"
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto min-w-0">
+            <div className="flex items-center gap-2 w-full sm:w-auto min-w-0">
+              <div className="relative flex-1 sm:w-64 min-w-0">
+                <select
+                  value={defaultProton}
+                  onChange={(e) => handleDefaultProtonChange(e.target.value)}
+                  disabled={savingDefaultProton || loadingProtons}
+                  className="w-full h-9 min-w-0 max-w-full appearance-none bg-steam-nav/90 hover:bg-steam-nav text-slate-100 text-xs font-medium rounded-xl pl-3 pr-8 border border-steam-border/80 hover:border-slate-500/80 focus:outline-none focus:border-steam-cyan/70 focus:ring-1 focus:ring-steam-cyan/25 transition-colors disabled:opacity-60 cursor-pointer truncate"
+                  aria-label="Версия Proton по умолчанию"
+                >
+                  {renderProtonSelectOptions(defaultProton)}
+                </select>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => loadProtonVersions(true)}
+                disabled={loadingProtons}
+                className="w-9 h-9 sm:w-auto sm:px-3 rounded-xl bg-steam-nav/90 hover:bg-slate-800 text-slate-200 hover:text-white border border-steam-border/80 hover:border-slate-500/80 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap flex-shrink-0"
+                title="Пересканировать установленные версии Proton и GE-Proton в системе"
               >
-                {renderProtonSelectOptions(defaultProton)}
-              </select>
+                <RefreshCw className={`w-3.5 h-3.5 text-steam-cyan ${loadingProtons ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Сканировать</span>
+              </button>
             </div>
 
             <button
               type="button"
-              onClick={() => loadProtonVersions(true)}
-              disabled={loadingProtons}
-              className="px-3 py-2 rounded-xl bg-steam-nav hover:bg-slate-800 text-slate-200 hover:text-white border border-steam-border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap flex-shrink-0"
-              title="Пересканировать установленные версии Proton и GE-Proton в системе"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 text-steam-cyan ${loadingProtons ? 'animate-spin' : ''}`} />
-              <span className="hidden xs:inline sm:inline">Сканировать</span>
-            </button>
-
-            <button
-              type="button"
               onClick={openProtonManager}
-              className="px-3 py-2 rounded-xl bg-steam-blue/20 text-steam-cyan border border-steam-cyan/30 hover:bg-steam-blue/30 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0"
+              className="w-full sm:w-auto h-9 px-3.5 rounded-xl bg-steam-blue/15 hover:bg-steam-blue/25 text-steam-cyan border border-steam-cyan/30 hover:border-steam-cyan/50 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0"
               title="Открыть менеджер версий GE-Proton и Proton-CachyOS"
             >
               {isProtonJobActive ? (
@@ -1456,7 +1459,7 @@ export const SteamLibrary: React.FC = () => {
                   {Math.round(protonJob.progress)}%
                 </span>
               ) : (protonSummary?.ge.hasUpdate || protonSummary?.cachyos.hasUpdate) ? (
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold">
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 text-[10px] font-bold">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   <span>Обновление</span>
                 </span>
