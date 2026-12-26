@@ -36,6 +36,13 @@ prepare_upgrade() {
     fi
     local source_dir=$unit_dir
     if [[ $previous == user ]]; then source_dir=$user_unit_dir; fi
+    local container unit_file old_image
+    for container in gamecube-web gamecube-torrent gamecube-proxy; do
+        if ! old_podman container exists "$container"; then
+            echo "Missing previous container: $container ($previous Podman). Restore the previous service before updating; no services stopped." >&2
+            return 1
+        fi
+    done
     backup=$(mktemp -d /var/backups/gamecube-update.XXXXXXXX)
     mkdir "$backup/units"
     for unit in "${units[@]}"; do
@@ -44,12 +51,11 @@ prepare_upgrade() {
     if [[ ! -f $backup/units/gamecube.pod && $previous == system ]]; then
         echo 'Existing manual system pod: use deploy/start-pod.sh. Original retained.' >&2; return 1
     fi
-    local container unit_file old_image
     for container in gamecube-web gamecube-torrent gamecube-proxy; do
-        old_podman inspect "$container" > "$backup/$container.json"
+        old_podman container inspect "$container" > "$backup/$container.json"
         unit_file="$backup/units/$container.container"
         if [[ -f $unit_file ]]; then
-            old_image=$(old_podman inspect --format '{{.Image}}' "$container")
+            old_image=$(old_podman container inspect --format '{{.Image}}' "$container")
             old_podman tag "$old_image" "localhost/$container:rollback-${backup##*.}"
             sed -i "s|^Image=.*|Image=localhost/$container:rollback-${backup##*.}|" "$unit_file"
         fi
@@ -57,7 +63,7 @@ prepare_upgrade() {
     # Keep explicit installation credentials. The distributed placeholder must
     # instead be replaced by the key provisioned in the new data volume.
     local saved_env="$backup/web.env"
-    old_podman inspect --format '{{range .Config.Env}}{{println .}}{{end}}' gamecube-web |
+    old_podman container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' gamecube-web |
         awk '/^JWT_SECRET=/ && $0 != "JWT_SECRET=gamecube-super-secret-key-change-in-production" {print}' > "$saved_env"
     chmod 600 "$saved_env"
     if [[ -s $saved_env ]]; then
@@ -66,7 +72,7 @@ prepare_upgrade() {
         WEB_ENV_FILE='EnvironmentFile=/etc/gamecube-manager/web.env'
     fi
     local mounted_downloads
-    mounted_downloads=$(old_podman inspect --format '{{range .Mounts}}{{if eq .Destination "/downloads"}}{{.Source}}{{end}}{{end}}' gamecube-torrent)
+    mounted_downloads=$(old_podman container inspect --format '{{range .Mounts}}{{if eq .Destination "/downloads"}}{{.Source}}{{end}}{{end}}' gamecube-torrent)
     if [[ ! -d $mounted_downloads ]]; then echo 'Cannot identify the existing downloads directory.' >&2; return 1; fi
     DOWNLOADS_DIR=$mounted_downloads
     DATA_VOLUME="gamecube-data-${backup##*.}"
@@ -78,7 +84,7 @@ prepare_upgrade() {
     local targets=("$DATA_VOLUME" "$PROFILE_VOLUME" "$CERT_VOLUME" "$CREDENTIAL_VOLUME")
     local sources=() i source bytes=0 size
     for i in "${!names[@]}"; do
-        source=$(old_podman inspect --format "{{range .Mounts}}{{if eq .Destination \"${destinations[i]}\"}}{{.Name}}{{end}}{{end}}" "${names[i]}")
+        source=$(old_podman container inspect --format "{{range .Mounts}}{{if eq .Destination \"${destinations[i]}\"}}{{.Name}}{{end}}{{end}}" "${names[i]}")
         if [[ -z $source && $i -ne 3 ]]; then echo "Unsupported mount: ${destinations[i]}; original retained" >&2; return 1; fi
         sources+=("$source")
         if [[ -n $source ]]; then

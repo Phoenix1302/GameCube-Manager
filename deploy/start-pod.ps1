@@ -40,7 +40,7 @@ if ($existing) {
         foreach ($entry in $state) {
             $container, $path, $variable = $entry
             $volume = Get-Variable $variable -ValueOnly
-            $info = (Invoke-Podman inspect $container | ConvertFrom-Json)[0]
+            $info = (Invoke-Podman container inspect $container | ConvertFrom-Json)[0]
             $mount = $info.Mounts | Where-Object Destination -eq $path
             if ($mount -and -not $mount.Name) { throw "Unexpected mount for ${container}:${path}; existing pod retained" }
             if ($mount -and $variable -eq 'downloadsVolume') { $downloadsVolume = $mount.Name; continue }
@@ -69,7 +69,7 @@ if ($existing) {
             }
         }
         foreach ($container in 'gamecube-web','gamecube-torrent','gamecube-proxy') {
-            $info = (Invoke-Podman inspect $container | ConvertFrom-Json)[0]
+            $info = (Invoke-Podman container inspect $container | ConvertFrom-Json)[0]
             $previous[$container] = $info
             $previousImages[$container] = $info.Image
             $hasLayerData = $state | Where-Object { $_[0] -eq $container -and (Test-Path (Join-Path $backup $_[2])) }

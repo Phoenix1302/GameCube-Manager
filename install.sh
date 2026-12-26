@@ -87,6 +87,11 @@ cd "$SCRIPT_DIR"
 GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 podman build --build-arg GIT_COMMIT="$GIT_COMMIT" --build-arg BUILD_DATE="$BUILD_DATE" -t localhost/gamecube-manager:1.2.5 .
+if [[ $(podman run --rm --network none localhost/gamecube-manager:1.2.5 printenv GIT_COMMIT) != "$GIT_COMMIT" ]]; then
+    echo 'Cached image has the wrong revision; rebuilding without the layer cache.' >&2
+    podman build --no-cache --build-arg GIT_COMMIT="$GIT_COMMIT" --build-arg BUILD_DATE="$BUILD_DATE" -t localhost/gamecube-manager:1.2.5 .
+    [[ $(podman run --rm --network none localhost/gamecube-manager:1.2.5 printenv GIT_COMMIT) == "$GIT_COMMIT" ]] || { echo 'Incorrect build revision; previous services retained.' >&2; exit 1; }
+fi
 podman build -t localhost/gamecube-torrent:1.2.5 deploy/qbittorrent
 podman build -t localhost/gamecube-proxy:1.2.5 deploy/nginx
 
@@ -409,7 +414,7 @@ for i in {1..30}; do
 done
 
 BUILT_IMG_ID="$(podman image inspect --format '{{.Id}}' localhost/gamecube-manager:1.2.5 2>/dev/null || true)"
-RUNNING_IMG_ID="$(podman inspect --format '{{.Image}}' gamecube-web 2>/dev/null || true)"
+RUNNING_IMG_ID="$(podman container inspect --format '{{.Image}}' gamecube-web 2>/dev/null || true)"
 
 if [ -n "$BUILT_IMG_ID" ] && [ -n "$RUNNING_IMG_ID" ] && [ "$BUILT_IMG_ID" != "$RUNNING_IMG_ID" ]; then
     echo -e "${RED}[ERROR]${NC} Running container image (${RUNNING_IMG_ID}) does not match built image (${BUILT_IMG_ID})!"

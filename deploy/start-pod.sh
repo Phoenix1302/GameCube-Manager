@@ -70,12 +70,12 @@ done
 if podman pod exists "${POD_NAME}"; then
     for spec in 'gamecube-web /app/backend/data data_volume' 'gamecube-torrent /config profile_volume' 'gamecube-proxy /etc/nginx/certs cert_volume' 'gamecube-web /run/gamecube credential_volume'; do
         read -r name target variable <<< "$spec"
-        current=$(podman inspect --format "{{range .Mounts}}{{if eq .Destination \"$target\"}}{{.Name}}{{end}}{{end}}" "$name")
+        current=$(podman container inspect --format "{{range .Mounts}}{{if eq .Destination \"$target\"}}{{.Name}}{{end}}{{end}}" "$name")
         if [[ -z $current && $variable == credential_volume ]]; then continue; fi
         [[ -n $current ]] || { echo "Unexpected $target storage; previous pod retained." >&2; exit 1; }
         printf -v "$variable" '%s' "$current"
     done
-    DOWNLOADS_DIR=$(podman inspect --format '{{range .Mounts}}{{if eq .Destination "/downloads"}}{{.Source}}{{end}}{{end}}' "$TORRENT_CONTAINER")
+    DOWNLOADS_DIR=$(podman container inspect --format '{{range .Mounts}}{{if eq .Destination "/downloads"}}{{.Source}}{{end}}{{end}}' "$TORRENT_CONTAINER")
     [[ -d $DOWNLOADS_DIR ]] || { echo 'Missing previous downloads directory' >&2; exit 1; }
     backup=$(mktemp -d "${HOME}/gamecube-rollback.XXXXXXXX")
     rollback_pod="gamecube-rollback-${backup##*.}"
