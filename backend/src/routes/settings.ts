@@ -9,31 +9,46 @@ import {
   cleanImageCache,
   cleanEntireCache,
 } from '../services/imageCache.js';
-import { isDesktopUserAgent } from '../services/rutracker.js';
+import {
+  isDesktopUserAgent,
+  getRutrackerCookieContext,
+  inspectCookieMeta,
+} from '../services/rutracker.js';
 
 function buildUserSettingsPayload(userId: number) {
   const userSettings = settingsQueries.getUserSettings(userId);
   const personalSgdbKey = settingsQueries.get(`user:${userId}:steamgriddb_api_key`, '').trim();
   const globalSgdbKey = settingsQueries.get('steamgriddb_api_key', config.steamGridDbApiKey).trim();
+  const cookieCtx = getRutrackerCookieContext(userId);
+  const activeUa =
+    cookieCtx.source === 'global'
+      ? settingsQueries.get('rutracker_user_agent', '')
+      : settingsQueries.get(`user:${userId}:rutracker_user_agent`, '') || settingsQueries.get('rutracker_user_agent', '');
 
   return {
     settings: {
       rutracker_url: userSettings.rutracker_url || settingsQueries.get('rutracker_url', 'https://rutracker.org'),
       rutracker_download_mode: userSettings.rutracker_download_mode || settingsQueries.get('rutracker_download_mode', 'magnet'),
-      rutracker_user_agent: userSettings.rutracker_user_agent || settingsQueries.get('rutracker_user_agent', ''),
+      rutracker_user_agent: activeUa,
       steamgriddb_api_key: personalSgdbKey,
       qbittorrent_url: 'http://127.0.0.1:8085',
     },
     steamgriddbHasGlobalKey: globalSgdbKey.length > 0,
-    cookieSource: settingsQueries.get(`user:${userId}:rutracker_cookie`) ? 'personal' : settingsQueries.get('rutracker_cookie') ? 'global' : 'none',
+    cookieSource: cookieCtx.source,
+    cookieMeta: {
+      hasSession: cookieCtx.hasSession,
+      hasCfClearance: cookieCtx.hasCfClearance,
+    },
   };
 }
 
 function adminSettings() {
   const { rutracker_cookie, ...settings } = settingsQueries.getAll();
+  const cookieRaw = (rutracker_cookie || '').trim();
   return {
     settings: { ...settings, qbittorrent_pass: qbPassword() },
-    cookieSource: rutracker_cookie ? 'global' : 'none',
+    cookieSource: cookieRaw ? 'global' : 'none',
+    cookieMeta: inspectCookieMeta(cookieRaw),
   };
 }
 
@@ -125,6 +140,10 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       if (allowedKeys.includes(key) && typeof value === 'string') {
         settingsQueries.setUserSetting(user.id, key, value.trim());
       }
+    }
+    // If personal cookie is cleared without changing UA, also clear personal UA override so admin global pair is inherited cleanly
+    if (typeof body.rutracker_cookie === 'string' && body.rutracker_cookie.trim() === '') {
+      settingsQueries.setUserSetting(user.id, 'rutracker_user_agent', '');
     }
 
     const userPayload = buildUserSettingsPayload(user.id);

@@ -20,6 +20,7 @@ import {
   Magnet,
   Copy,
   FolderOpen,
+  Upload,
 } from 'lucide-react';
 import { api } from '../services/api';
 import { useConfirm } from '../context/ConfirmContext';
@@ -51,6 +52,7 @@ export const GameModal: React.FC<GameModalProps> = ({
   const [rutrackerReleases, setRutrackerReleases] = useState<RutrackerRelease[]>([]);
   const [rutrackerError, setRutrackerError] = useState<string | null>(null);
   const [browserSearch, setBrowserSearch] = useState('');
+  const [rutrackerBaseUrl, setRutrackerBaseUrl] = useState('https://rutracker.org');
   const [rutrackerConfigured, setRutrackerConfigured] = useState<boolean | null>(null);
   const [customSearchQuery, setCustomSearchQuery] = useState('');
   const [downloadSavePath, setDownloadSavePath] = useState<string>('/mnt/game_data/Games');
@@ -59,6 +61,9 @@ export const GameModal: React.FC<GameModalProps> = ({
   const [downloadMessage, setDownloadMessage] = useState<string | null>(null);
   const [copyingTopicId, setCopyingTopicId] = useState<number | null>(null);
   const [copiedTopicId, setCopiedTopicId] = useState<number | null>(null);
+  const [manualMagnet, setManualMagnet] = useState('');
+  const [addingManualMagnet, setAddingManualMagnet] = useState(false);
+  const [uploadingTorrentFile, setUploadingTorrentFile] = useState(false);
 
   const handleCopyMagnet = async (release: RutrackerRelease) => {
     setCopyingTopicId(release.id);
@@ -92,6 +97,7 @@ export const GameModal: React.FC<GameModalProps> = ({
     try {
       const res = await api.get('/rutracker/search', { params: { q } });
       setBrowserSearch(res.data.openInBrowser ? res.data.query : '');
+      if (res.data.baseUrl) setRutrackerBaseUrl(res.data.baseUrl);
       if (res.data.configured === false) {
         setRutrackerConfigured(false);
         setRutrackerError(res.data.error || 'RuTracker не настроен в Настройках');
@@ -115,6 +121,56 @@ export const GameModal: React.FC<GameModalProps> = ({
     setShowRutracker(nextState);
     if (nextState && rutrackerReleases.length === 0 && !searchingRutracker) {
       fetchRutracker(details?.name);
+    }
+  };
+
+  const handleAddManualMagnet = async () => {
+    const trimmed = manualMagnet.trim();
+    if (!trimmed) return;
+    setAddingManualMagnet(true);
+    setDownloadMessage(null);
+    try {
+      await api.post('/torrents/add', {
+        urls: trimmed,
+        savePath: downloadSavePath || undefined,
+      });
+      setManualMagnet('');
+      setDownloadMessage('Magnet-ссылка отправлена в qBittorrent!');
+      setTimeout(() => setDownloadMessage(null), 5000);
+    } catch (err: any) {
+      await alert({
+        title: 'Ошибка торрента',
+        message: err.response?.data?.error || err.message,
+        variant: 'danger',
+      });
+    } finally {
+      setAddingManualMagnet(false);
+    }
+  };
+
+  const handleManualTorrentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingTorrentFile(true);
+    setDownloadMessage(null);
+    try {
+      const formData = new FormData();
+      if (downloadSavePath) {
+        formData.append('savepath', downloadSavePath);
+      }
+      formData.append('file', file);
+      await api.post('/torrents/upload', formData);
+      setDownloadMessage(`Файл «${file.name}» отправлен в qBittorrent!`);
+      setTimeout(() => setDownloadMessage(null), 5000);
+    } catch (err: any) {
+      await alert({
+        title: 'Ошибка загрузки .torrent',
+        message: err.response?.data?.error || err.message,
+        variant: 'danger',
+      });
+    } finally {
+      setUploadingTorrentFile(false);
     }
   };
 
@@ -455,7 +511,7 @@ export const GameModal: React.FC<GameModalProps> = ({
                         <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
                         <span>{rutrackerError}</span>
                       </div>
-                      {browserSearch && <RutrackerSearchLink query={browserSearch} />}
+                      {browserSearch && <RutrackerSearchLink query={browserSearch} baseUrl={rutrackerBaseUrl} />}
                       {rutrackerConfigured === false && (
                         <button
                           type="button"
@@ -469,6 +525,46 @@ export const GameModal: React.FC<GameModalProps> = ({
                           <span>Настроить RuTracker</span>
                         </button>
                       )}
+                    </div>
+                  )}
+
+                  {/* Browser handoff: paste magnet or upload .torrent downloaded in browser */}
+                  {browserSearch && (
+                    <div className="p-3 rounded-xl bg-steam-nav/70 border border-steam-border/70 space-y-2.5">
+                      <p className="text-[11px] text-slate-400">
+                        Найдите раздачу в браузере, затем вставьте скопированную Magnet-ссылку или загрузите <code>.torrent</code>-файл — он уйдёт в выбранную папку назначения:
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <div className="flex-1 flex gap-2">
+                          <input
+                            type="text"
+                            value={manualMagnet}
+                            onChange={(e) => setManualMagnet(e.target.value)}
+                            placeholder="magnet:?xt=urn:btih:..."
+                            className="flex-1 min-w-0 bg-steam-card text-slate-100 text-xs font-mono rounded-lg px-3 py-1.5 border border-steam-border focus:outline-none focus:border-steam-cyan"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleAddManualMagnet}
+                            disabled={addingManualMagnet || !manualMagnet.trim()}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                          >
+                            {addingManualMagnet ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Magnet className="w-3.5 h-3.5" />}
+                            <span>Скачать</span>
+                          </button>
+                        </div>
+                        <label className="px-3 py-1.5 rounded-lg bg-steam-card hover:bg-slate-800 text-slate-200 border border-steam-border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0 transition-colors">
+                          {uploadingTorrentFile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5 text-steam-cyan" />}
+                          <span>.torrent файл</span>
+                          <input
+                            type="file"
+                            accept=".torrent"
+                            onChange={handleManualTorrentUpload}
+                            disabled={uploadingTorrentFile}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
                     </div>
                   )}
 

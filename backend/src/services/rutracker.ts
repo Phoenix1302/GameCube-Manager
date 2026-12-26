@@ -20,6 +20,7 @@ export interface RutrackerRelease {
 export interface RutrackerSearchResult {
   configured: boolean;
   query: string;
+  baseUrl?: string;
   total: number;
   releases: RutrackerRelease[];
   warning?: string;
@@ -80,11 +81,68 @@ export function decodeHtmlEntities(text: string): string {
 }
 
 /**
- * Formats RuTracker base URL
+ * Formats and validates RuTracker base URL (supports per-user mirror with global fallback)
  */
-export function getRutrackerBaseUrl(): string {
-  const url = settingsQueries.get('rutracker_url', 'https://rutracker.org');
-  return url.replace(/\/+$/, '');
+export function getRutrackerBaseUrl(userId?: number): string {
+  const raw = (
+    userId
+      ? settingsQueries.getUserSetting(userId, 'rutracker_url', 'https://rutracker.org')
+      : settingsQueries.get('rutracker_url', 'https://rutracker.org')
+  ).trim();
+
+  if (!raw) return 'https://rutracker.org';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '');
+    }
+  } catch {}
+  return 'https://rutracker.org';
+}
+
+export interface RutrackerCookieContext {
+  source: 'personal' | 'global' | 'none';
+  raw: string;
+  hasSession: boolean;
+  hasCfClearance: boolean;
+}
+
+export function inspectCookieMeta(rawCookie: string): { hasSession: boolean; hasCfClearance: boolean } {
+  const raw = (rawCookie || '').trim();
+  if (!raw) {
+    return { hasSession: false, hasCfClearance: false };
+  }
+  const hasSession = raw.includes('=')
+    ? /(?:^|;\s*)(?:bb_session|bb_data)\s*=/.test(raw)
+    : raw.length > 0;
+  const hasCfClearance = /(?:^|;\s*)cf_clearance\s*=/.test(raw);
+  return { hasSession, hasCfClearance };
+}
+
+/**
+ * Resolves the active RuTracker cookie and its ownership source (personal vs global)
+ * so User-Agent selection stays paired with the cookie owner.
+ */
+export function getRutrackerCookieContext(userId?: number): RutrackerCookieContext {
+  const personalRaw = userId
+    ? (settingsQueries.get(`user:${userId}:rutracker_cookie`, '') || '').trim()
+    : '';
+  const globalRaw = (settingsQueries.get('rutracker_cookie', '') || '').trim();
+
+  const source: 'personal' | 'global' | 'none' = personalRaw
+    ? 'personal'
+    : globalRaw
+      ? 'global'
+      : 'none';
+  const raw = personalRaw || globalRaw;
+  const meta = inspectCookieMeta(raw);
+
+  return {
+    source,
+    raw,
+    hasSession: meta.hasSession,
+    hasCfClearance: meta.hasCfClearance,
+  };
 }
 
 /**
@@ -94,13 +152,7 @@ export function getRutrackerBaseUrl(): string {
  * Supports per-user cookies with fallback to system settings.
  */
 export function getRutrackerCookieHeader(userId?: number): string {
-  let raw = '';
-  if (userId) {
-    raw = (settingsQueries.getUserSetting(userId, 'rutracker_cookie') || '').trim();
-  }
-  if (!raw) {
-    raw = (settingsQueries.get('rutracker_cookie', '') || '').trim();
-  }
+  const { raw } = getRutrackerCookieContext(userId);
   if (!raw) return '';
 
   // If user pasted pairs like "bb_session=...; cf_clearance=..." or "bb_data=..."
@@ -160,32 +212,54 @@ export function saveDesktopUserAgentIfApplicable(incomingUa?: string, userId?: n
   }
 }
 
+function buildChromiumClientHints(ua: string): Record<string, string> {
+  const edgeMatch = ua.match(/Edg\/(\d+)/i);
+  const chromeMatch = ua.match(/Chrome\/(\d+)/i);
+  if (!chromeMatch && !edgeMatch) {
+    return {};
+  }
+
+  const platform = /Macintosh|Mac OS X/i.test(ua)
+    ? '"macOS"'
+    : /Linux|X11/i.test(ua)
+      ? '"Linux"'
+      : '"Windows"';
+
+  const chromeVer = chromeMatch?.[1] || edgeMatch?.[1] || '133';
+  const secChUa = edgeMatch
+    ? `"Chromium";v="${chromeVer}", "Microsoft Edge";v="${edgeMatch[1]}", "Not?A_Brand";v="99"`
+    : `"Chromium";v="${chromeVer}", "Google Chrome";v="${chromeVer}", "Not?A_Brand";v="99"`;
+
+  return {
+    'Sec-Ch-Ua': secChUa,
+    'Sec-Ch-Ua-Mobile': '?0',
+    'Sec-Ch-Ua-Platform': platform,
+  };
+}
+
 /**
- * Common browser headers to avoid anti-bot blocks.
- * Prioritizes user's explicitly configured User-Agent to match cf_clearance cookies.
+ * Common browser headers paired cleanly with the active cookie owner's User-Agent.
  */
 export function getBrowserHeaders(extraCookie?: string, customUa?: string, userId?: number) {
-  const baseUrl = getRutrackerBaseUrl();
+  const baseUrl = getRutrackerBaseUrl(userId);
+  const cookieCtx = getRutrackerCookieContext(userId);
   const cookie = extraCookie || getRutrackerCookieHeader(userId);
 
-  // Priority for User-Agent:
-  // 1. Explicitly saved user User-Agent from DB (highest priority - user configured it to match their cf_clearance!)
-  // 2. Explicitly saved global User-Agent from DB
-  // 3. Current incoming desktop User-Agent (if valid desktop browser and DB was empty)
-  // 4. Fallback DEFAULT_DESKTOP_UA
+  const personalUa = userId
+    ? (settingsQueries.get(`user:${userId}:rutracker_user_agent`, '') || '').trim()
+    : '';
+  const globalUa = (settingsQueries.get('rutracker_user_agent', '') || '').trim();
+
+  // Pair User-Agent with the owner of the active cookie:
+  // - If personal cookie is active: personal UA -> incoming desktop UA -> global UA
+  // - If inherited global cookie is active: global UA -> incoming desktop UA (never override admin cookie with another user's UA)
   let ua = '';
-  if (userId) {
-    const userUa = (settingsQueries.getUserSetting(userId, 'rutracker_user_agent') || '').trim();
-    if (userUa) {
-      ua = userUa;
-    }
+  if (cookieCtx.source === 'global') {
+    ua = globalUa;
+  } else {
+    ua = personalUa || globalUa;
   }
-  if (!ua) {
-    const globalUa = (settingsQueries.get('rutracker_user_agent', '') || '').trim();
-    if (globalUa) {
-      ua = globalUa;
-    }
-  }
+
   if (!ua && isDesktopUserAgent(customUa)) {
     ua = customUa!.trim();
     saveDesktopUserAgentIfApplicable(customUa, userId);
@@ -203,7 +277,7 @@ export function getBrowserHeaders(extraCookie?: string, customUa?: string, userI
     'Cache-Control': 'no-cache',
     'Pragma': 'no-cache',
     'Referer': `${baseUrl}/forum/index.php`,
-    'Sec-Ch-Ua-Mobile': '?0',
+    ...buildChromiumClientHints(ua),
     'Sec-Fetch-Dest': 'document',
     'Sec-Fetch-Mode': 'navigate',
     'Sec-Fetch-Site': 'same-origin',
@@ -260,7 +334,7 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
     };
   }
 
-  const baseUrl = getRutrackerBaseUrl();
+  const baseUrl = getRutrackerBaseUrl(userId);
   const encodedQuery = encodeWindows1251(cleanQ);
   const searchUrl = `${baseUrl}/forum/tracker.php?nm=${encodedQuery}`;
 
@@ -281,6 +355,7 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
       return {
         configured: true,
         query: cleanQ,
+        baseUrl,
         total: 0,
         releases: [],
         openInBrowser: true,
@@ -293,6 +368,7 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
       return {
         configured: true,
         query: cleanQ,
+        baseUrl,
         total: 0,
         releases: [],
         error: 'Сессия RuTracker не авторизована. Проверьте правильность cookie bb_session в разделе Настройки.',
@@ -364,6 +440,7 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
     return {
       configured: true,
       query: cleanQ,
+      baseUrl,
       total: releases.length,
       releases,
     };
@@ -373,6 +450,7 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
       return {
         configured: true,
         query: cleanQ,
+        baseUrl,
         total: 0,
         releases: [],
         openInBrowser: true,
@@ -384,6 +462,7 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
     return {
       configured: true,
       query: cleanQ,
+      baseUrl,
       total: 0,
       releases: [],
       error: `Ошибка при поиске на RuTracker: ${err.message}`,
@@ -492,7 +571,7 @@ export function buildMagnetUri(btih: string, title?: string): string {
  */
 export async function getRutrackerMagnet(topicId: number, title?: string, userId?: number, incomingUa?: string): Promise<string> {
   const cookie = getRutrackerCookieHeader(userId);
-  const baseUrl = getRutrackerBaseUrl();
+  const baseUrl = getRutrackerBaseUrl(userId);
 
   // 1. Try scraping from viewtopic.php HTML
   try {
@@ -607,7 +686,7 @@ export async function downloadTorrentToQBit(
     throw new Error('RuTracker cookie не настроены');
   }
 
-  const baseUrl = getRutrackerBaseUrl();
+  const baseUrl = getRutrackerBaseUrl(userId);
   const dlUrl = `${baseUrl}/forum/dl.php?t=${topicId}`;
 
   const dlResponse = await axios.get(dlUrl, {
@@ -658,7 +737,7 @@ export async function downloadTorrentToQBit(
 export async function testRutrackerConnection(customUa?: string, userId?: number): Promise<{ success: boolean; message: string; username?: string }> {
   const cookie = getRutrackerCookieHeader(userId);
   const login = settingsQueries.get('rutracker_login', '').trim();
-  const baseUrl = getRutrackerBaseUrl();
+  const baseUrl = getRutrackerBaseUrl(userId);
 
   if (!cookie && !login) {
     return {

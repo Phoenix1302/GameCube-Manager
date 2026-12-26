@@ -57,6 +57,7 @@ export const Torrents: React.FC = () => {
   const [ruReleases, setRuReleases] = useState<RutrackerRelease[]>([]);
   const [ruError, setRuError] = useState<string | null>(null);
   const [browserSearch, setBrowserSearch] = useState('');
+  const [ruBaseUrl, setRuBaseUrl] = useState('https://rutracker.org');
   const [ruConfigured, setRuConfigured] = useState<boolean | null>(null);
   const [ruDownloadingId, setRuDownloadingId] = useState<number | null>(null);
   const [ruSuccessMap, setRuSuccessMap] = useState<Record<number, boolean>>({});
@@ -100,6 +101,7 @@ export const Torrents: React.FC = () => {
     try {
       const res = await api.get('/rutracker/search', { params: { q } });
       setBrowserSearch(res.data.openInBrowser ? res.data.query : '');
+      if (res.data.baseUrl) setRuBaseUrl(res.data.baseUrl);
       if (res.data.configured === false) {
         setRuConfigured(false);
         setRuError(res.data.error || 'RuTracker не настроен в Настройках');
@@ -841,7 +843,7 @@ export const Torrents: React.FC = () => {
                   <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
                   <span>{ruError}</span>
                 </div>
-                {browserSearch && <RutrackerSearchLink query={browserSearch} />}
+                {browserSearch && <RutrackerSearchLink query={browserSearch} baseUrl={ruBaseUrl} />}
                 {ruConfigured === false && (
                   <button
                     type="button"

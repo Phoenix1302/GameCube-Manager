@@ -66,6 +66,12 @@ export const Settings: React.FC = () => {
   const [showSgdbKey, setShowSgdbKey] = useState(false);
   const [hasGlobalSgdbKey, setHasGlobalSgdbKey] = useState(false);
   const [cookieSource, setCookieSource] = useState('none');
+  const [cookieMeta, setCookieMeta] = useState<{ hasSession: boolean; hasCfClearance: boolean }>({
+    hasSession: false,
+    hasCfClearance: false,
+  });
+  const [uaEditedManually, setUaEditedManually] = useState(false);
+  const [uaAutoSynced, setUaAutoSynced] = useState(false);
 
   // Cache stats & cleaning states
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
@@ -150,10 +156,15 @@ export const Settings: React.FC = () => {
     try {
       setLoading(true);
       const res = await api.get('/settings');
-      setCookieSource(res.data.cookieSource);
+      setCookieSource(res.data.cookieSource || 'none');
+      if (res.data.cookieMeta) {
+        setCookieMeta(res.data.cookieMeta);
+      }
       if (res.data.settings) {
         setSettings(res.data.settings);
       }
+      setUaEditedManually(false);
+      setUaAutoSynced(false);
       if (typeof res.data.steamgriddbHasGlobalKey === 'boolean') {
         setHasGlobalSgdbKey(res.data.steamgriddbHasGlobalKey);
       }
@@ -165,13 +176,46 @@ export const Settings: React.FC = () => {
   };
 
   const handleChange = (key: string, value: string) => {
+    if (key === 'rutracker_user_agent') {
+      setUaEditedManually(true);
+      setUaAutoSynced(false);
+      setSettings((prev) => ({ ...prev, [key]: value }));
+      return;
+    }
+
+    if (key === 'rutracker_cookie') {
+      const isDesktopBrowser =
+        typeof navigator !== 'undefined' &&
+        !/Mobile|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+
+      setSettings((prev) => {
+        const next: Record<string, string> = { ...prev, rutracker_cookie: value };
+        if (value.trim().length > 0 && isDesktopBrowser && !uaEditedManually) {
+          if (next.rutracker_user_agent !== navigator.userAgent) {
+            next.rutracker_user_agent = navigator.userAgent;
+            setUaAutoSynced(true);
+          }
+        } else if (value === '' && !uaEditedManually && !isAdmin) {
+          next.rutracker_user_agent = '';
+          setUaAutoSynced(false);
+        }
+        return next;
+      });
+      return;
+    }
+
     setSettings((prev) => ({ ...prev, [key]: value }));
   };
 
   const saveSettings = async () => {
     const res = await api.post('/settings', settings);
-    setCookieSource(res.data.cookieSource);
-    setSettings(previous => {
+    setCookieSource(res.data.cookieSource || 'none');
+    if (res.data.cookieMeta) {
+      setCookieMeta(res.data.cookieMeta);
+    }
+    setUaEditedManually(false);
+    setUaAutoSynced(false);
+    setSettings((previous) => {
       if (previous.rutracker_cookie !== settings.rutracker_cookie) return previous;
       const { rutracker_cookie, ...rest } = previous;
       return rest;
@@ -545,12 +589,12 @@ export const Settings: React.FC = () => {
                   Cookie сессии (bb_data / bb_session) — <span className="text-emerald-400 font-bold">Рекомендуемый способ</span>
                 </label>
                 <a
-                  href="https://rutracker.org"
+                  href={settings.rutracker_url || 'https://rutracker.org'}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="text-[11px] text-steam-accent hover:underline flex items-center gap-1"
                 >
-                  <span>Открыть rutracker.org</span>
+                  <span>Открыть трекер</span>
                   <ExternalLink className="w-3 h-3" />
                 </a>
               </div>
@@ -558,14 +602,60 @@ export const Settings: React.FC = () => {
                 type="text"
                 value={settings.rutracker_cookie || ''}
                 onChange={(e) => handleChange('rutracker_cookie', e.target.value)}
-                placeholder="bb_session=0-4...; cf_clearance=CkZ... (или вся строка Cookie)"
+                placeholder={
+                  cookieSource !== 'none'
+                    ? 'Сохранённая cookie скрыта (вставьте новую для замены)'
+                    : 'bb_session=0-4...; cf_clearance=CkZ... (или вся строка Cookie)'
+                }
                 className="w-full bg-steam-nav text-slate-100 font-mono text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
               />
-              <p className="text-[11px] text-slate-400 mt-1">
-                Для обхода Cloudflare: вставьте <code>bb_session=...; cf_clearance=...</code> или скопируйте всю строку <code>Cookie</code> из вкладки <b>Сеть (Network)</b> DevTools браузера.
-                <span className="text-steam-cyan block mt-0.5">{settings.rutracker_cookie === '' ? 'Cookie будет удалена при сохранении.' : cookieSource === 'personal' ? 'Используется личный аккаунт.' : cookieSource === 'global' ? 'Используется общий аккаунт.' : 'Аккаунт не настроен.'}</span>
-              </p>
-              {(cookieSource === 'personal' || (isAdmin && cookieSource === 'global')) && <button type="button" onClick={() => handleChange('rutracker_cookie', '')}>Удалить сохранённую cookie</button>}
+              <div className="text-[11px] text-slate-400 mt-1.5 space-y-1">
+                <p>
+                  Для обхода Cloudflare: вставьте <code>bb_session=...; cf_clearance=...</code> или скопируйте всю строку <code>Cookie</code> из вкладки <b>Сеть (Network)</b> DevTools браузера.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <span className="text-steam-cyan font-medium">
+                    {settings.rutracker_cookie === ''
+                      ? 'Cookie будет удалена при сохранении.'
+                      : cookieSource === 'personal'
+                        ? 'Используется личная cookie.'
+                        : cookieSource === 'global'
+                          ? 'Используется общая cookie администратора.'
+                          : 'Cookie не настроена.'}
+                  </span>
+                  {cookieSource !== 'none' && settings.rutracker_cookie !== '' && (
+                    <>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                          cookieMeta.hasSession
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        }`}
+                      >
+                        {cookieMeta.hasSession ? 'bb_session ✓' : 'нет bb_session'}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                          cookieMeta.hasCfClearance
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        }`}
+                      >
+                        {cookieMeta.hasCfClearance ? 'cf_clearance ✓' : 'без cf_clearance'}
+                      </span>
+                    </>
+                  )}
+                  {(cookieSource === 'personal' || (isAdmin && cookieSource === 'global')) && settings.rutracker_cookie !== '' && (
+                    <button
+                      type="button"
+                      onClick={() => handleChange('rutracker_cookie', '')}
+                      className="text-[11px] font-medium text-red-400 hover:text-red-300 underline cursor-pointer ml-auto"
+                    >
+                      Удалить сохранённую cookie
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
 
             <div>
@@ -605,7 +695,8 @@ export const Settings: React.FC = () => {
               </div>
               <p className="text-[11px] text-slate-400 mt-1">
                 Кука <code className="text-emerald-400">cf_clearance</code> от Cloudflare жестко привязана к точному User-Agent браузера, в котором она была получена. Если вы копируете куки из этого браузера, нажмите кнопку <b className="text-steam-accent">«Вставить текущий браузер»</b>.
-                {!isAdmin && <span className="text-steam-cyan block mt-0.5">Сохраняется в вашем персональном профиле и используется для всех ваших запросов к RuTracker.</span>}
+                {uaAutoSynced && <span className="text-emerald-400 block mt-0.5">User-Agent автоматически синхронизирован с текущим браузером под новую cookie.</span>}
+                {!isAdmin && <span className="text-steam-cyan block mt-0.5">Сохраняется в вашем персональном профиле (если используется общая cookie админа, применяется UA администратора).</span>}
               </p>
             </div>
 

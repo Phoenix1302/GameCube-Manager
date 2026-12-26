@@ -6,6 +6,7 @@ import {
   testRutrackerConnection,
   isRutrackerConfigured,
   saveDesktopUserAgentIfApplicable,
+  getRutrackerBaseUrl,
 } from '../services/rutracker.js';
 import { settingsQueries } from '../db/index.js';
 import { authenticate, getAuthUser } from '../middleware/auth.js';
@@ -20,6 +21,7 @@ export async function rutrackerRoutes(fastify: FastifyInstance) {
     saveDesktopUserAgentIfApplicable(ua, user?.id);
     return {
       configured: isRutrackerConfigured(user?.id),
+      baseUrl: getRutrackerBaseUrl(user?.id),
     };
   });
 
