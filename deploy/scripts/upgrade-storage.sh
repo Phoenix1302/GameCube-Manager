@@ -127,6 +127,16 @@ rollback_upgrade() {
     if [[ -f $backup/units/gamecube.pod ]]; then
         cp -p "$backup/units/"* "$destination/"
         old_systemctl daemon-reload
-        old_systemctl start gamecube-pod.service
+        # daemon-reload retains start-limit counters from the failed release.
+        # Starting the pod alone can succeed even when a wanted container fails.
+        local services=(gamecube-pod.service) unit
+        for unit in "$backup/units/"*.container; do
+            [[ -f $unit ]] || continue
+            unit=${unit##*/}
+            services+=("${unit%.container}.service")
+        done
+        old_systemctl reset-failed "${services[@]}"
+        old_systemctl start "${services[@]}"
+        for unit in "${services[@]}"; do old_systemctl is-active --quiet "$unit" || return 1; done
     else old_podman pod start gamecube-pod; fi
 }
