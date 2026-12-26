@@ -24,6 +24,7 @@ export interface RutrackerSearchResult {
   releases: RutrackerRelease[];
   warning?: string;
   error?: string;
+  openInBrowser?: boolean;
 }
 
 /**
@@ -274,15 +275,16 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
 
     // Check for Cloudflare challenge response
     if (
-      (html.includes('Just a moment...') || html.includes('<title>Just a Moment...</title>')) &&
-      !html.includes('viewtopic.php')
+      response.headers['cf-mitigated'] === 'challenge' ||
+      ((html.includes('Just a moment...') || html.includes('<title>Just a Moment...</title>')) && !html.includes('viewtopic.php'))
     ) {
       return {
         configured: true,
         query: cleanQ,
         total: 0,
         releases: [],
-        error: 'Доступ ограничен Cloudflare. Обновите cookie cf_clearance в разделе Настройки.',
+        openInBrowser: true,
+        error: 'Cloudflare запросил проверку браузера. Откройте поиск на сайте RuTracker.',
       };
     }
 
@@ -366,13 +368,17 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
       releases,
     };
   } catch (err: any) {
-    if (err.response?.status === 403) {
+    const challenge = err.response?.headers?.['cf-mitigated'] === 'challenge';
+    if (challenge || err.response?.status === 403) {
       return {
         configured: true,
         query: cleanQ,
         total: 0,
         releases: [],
-        error: 'Доступ ограничен Cloudflare (403 Forbidden). Обновите cookie cf_clearance и bb_session в разделе Настройки.',
+        openInBrowser: true,
+        error: challenge
+          ? 'Cloudflare запросил проверку браузера. Откройте поиск на сайте RuTracker.'
+          : 'Страница поиска RuTracker отклонила запрос панели (HTTP 403). Причина отказа не установлена.',
       };
     }
     return {
@@ -680,14 +686,14 @@ export async function testRutrackerConnection(customUa?: string, userId?: number
       return {
         success: true,
         username,
-        message: `Успешное подключение к RuTracker! Авторизован как: ${username}`,
+        message: `Главная страница RuTracker: ${username}. Доступ к поиску этой кнопкой не проверяется.`,
       };
     }
 
     if (html.includes('login.php?logout=1') || html.includes('mode=viewprofile')) {
       return {
         success: true,
-        message: 'Подключение к RuTracker успешно! Активная сессия подтверждена.',
+        message: 'Главная страница RuTracker доступна. Доступ к поиску этой кнопкой не проверяется.',
       };
     }
 

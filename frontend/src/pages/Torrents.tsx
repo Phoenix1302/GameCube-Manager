@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { api } from '../services/api';
 import { useConfirm } from '../context/ConfirmContext';
+import { RutrackerSearchLink } from '../components/RutrackerSearchLink';
 import { TorrentItem, TorrentTransfer, RutrackerRelease } from '../types';
 import { TorrentDisclaimer } from '../components/TorrentDisclaimer';
 
@@ -55,6 +56,7 @@ export const Torrents: React.FC = () => {
   const [ruSearching, setRuSearching] = useState(false);
   const [ruReleases, setRuReleases] = useState<RutrackerRelease[]>([]);
   const [ruError, setRuError] = useState<string | null>(null);
+  const [browserSearch, setBrowserSearch] = useState('');
   const [ruConfigured, setRuConfigured] = useState<boolean | null>(null);
   const [ruDownloadingId, setRuDownloadingId] = useState<number | null>(null);
   const [ruSuccessMap, setRuSuccessMap] = useState<Record<number, boolean>>({});
@@ -91,10 +93,13 @@ export const Torrents: React.FC = () => {
     if (!q) return;
 
     setRuSearching(true);
+    setBrowserSearch('');
+    setRuReleases([]);
     setRuError(null);
     setRuStatusMsg(null);
     try {
       const res = await api.get('/rutracker/search', { params: { q } });
+      setBrowserSearch(res.data.openInBrowser ? res.data.query : '');
       if (res.data.configured === false) {
         setRuConfigured(false);
         setRuError(res.data.error || 'RuTracker не настроен в Настройках');
@@ -836,6 +841,7 @@ export const Torrents: React.FC = () => {
                   <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
                   <span>{ruError}</span>
                 </div>
+                {browserSearch && <RutrackerSearchLink query={browserSearch} />}
                 {ruConfigured === false && (
                   <button
                     type="button"

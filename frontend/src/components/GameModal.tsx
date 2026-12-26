@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { api } from '../services/api';
 import { useConfirm } from '../context/ConfirmContext';
+import { RutrackerSearchLink } from './RutrackerSearchLink';
 import { GameDetails, RutrackerRelease } from '../types';
 
 interface GameModalProps {
@@ -49,6 +50,7 @@ export const GameModal: React.FC<GameModalProps> = ({
   const [searchingRutracker, setSearchingRutracker] = useState(false);
   const [rutrackerReleases, setRutrackerReleases] = useState<RutrackerRelease[]>([]);
   const [rutrackerError, setRutrackerError] = useState<string | null>(null);
+  const [browserSearch, setBrowserSearch] = useState('');
   const [rutrackerConfigured, setRutrackerConfigured] = useState<boolean | null>(null);
   const [customSearchQuery, setCustomSearchQuery] = useState('');
   const [downloadSavePath, setDownloadSavePath] = useState<string>('/mnt/game_data/Games');
@@ -83,10 +85,13 @@ export const GameModal: React.FC<GameModalProps> = ({
     if (!q) return;
 
     setSearchingRutracker(true);
+    setBrowserSearch('');
+    setRutrackerReleases([]);
     setRutrackerError(null);
     setDownloadMessage(null);
     try {
       const res = await api.get('/rutracker/search', { params: { q } });
+      setBrowserSearch(res.data.openInBrowser ? res.data.query : '');
       if (res.data.configured === false) {
         setRutrackerConfigured(false);
         setRutrackerError(res.data.error || 'RuTracker не настроен в Настройках');
@@ -450,6 +455,7 @@ export const GameModal: React.FC<GameModalProps> = ({
                         <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
                         <span>{rutrackerError}</span>
                       </div>
+                      {browserSearch && <RutrackerSearchLink query={browserSearch} />}
                       {rutrackerConfigured === false && (
                         <button
                           type="button"
