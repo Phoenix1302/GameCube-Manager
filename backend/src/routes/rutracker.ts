@@ -21,7 +21,7 @@ export async function rutrackerRoutes(fastify: FastifyInstance) {
     saveDesktopUserAgentIfApplicable(ua, user?.id);
     return {
       configured: isRutrackerConfigured(user?.id),
-      baseUrl: getRutrackerBaseUrl(user?.id),
+      baseUrl: getRutrackerBaseUrl(),
     };
   });
 

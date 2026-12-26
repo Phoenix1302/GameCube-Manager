@@ -534,23 +534,23 @@ export const Settings: React.FC = () => {
         </div>
 
         {/* RuTracker Integration - Accessible to both Admin and Users */}
-        <div className="p-6 rounded-2xl bg-steam-card border border-steam-border/80 shadow-xl space-y-5">
+        <div className="min-w-0 p-4 sm:p-6 rounded-2xl bg-steam-card border border-steam-border/80 shadow-xl space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <DownloadCloud className="w-5 h-5 text-emerald-400" />
-              <div>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <span>Интеграция с RuTracker (Автопоиск раздач)</span>
+            <div className="flex min-w-0 items-start gap-2.5">
+              <DownloadCloud className="mt-0.5 w-5 h-5 shrink-0 text-emerald-400" />
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-white flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span>RuTracker</span>
                   {!isAdmin && (
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                     <span className="whitespace-nowrap text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
                       Личные настройки
                     </span>
                   )}
                 </h3>
-                <p className="text-xs text-slate-400">
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
                   {isAdmin
-                    ? 'Позволяет находить и скачивать раздачи прямо из карточки любой игры (системные параметры по умолчанию)'
-                    : 'Ваша персональная сессия для поиска и запуска торрентов прямо из карточки игры'}
+                    ? 'Общие настройки поиска раздач из карточки игры.'
+                    : 'Поиск раздач из карточки игры через ваш аккаунт.'}
                 </p>
               </div>
             </div>
@@ -558,7 +558,7 @@ export const Settings: React.FC = () => {
               type="button"
               onClick={testRutracker}
               disabled={testingRutracker}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-xs font-semibold text-slate-200 border border-steam-border transition-colors cursor-pointer self-start sm:self-auto"
+              className="inline-flex w-full sm:w-auto shrink-0 min-h-11 items-center justify-center gap-1.5 px-3.5 rounded-lg bg-steam-nav hover:bg-steam-cardHover text-xs font-semibold text-slate-200 border border-steam-border transition-colors cursor-pointer"
             >
               {testingRutracker ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
               <span>Проверить RuTracker</span>
@@ -584,46 +584,45 @@ export const Settings: React.FC = () => {
 
           <div className="space-y-4">
             <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-semibold text-slate-300">
-                  Cookie сессии (bb_data / bb_session) — <span className="text-emerald-400 font-bold">Рекомендуемый способ</span>
+              <div className="flex flex-wrap items-center justify-between gap-x-3 mb-1.5">
+                <label htmlFor="rutracker-cookie" className="text-sm font-semibold text-slate-200">
+                  Cookie сессии
                 </label>
                 <a
                   href={settings.rutracker_url || 'https://rutracker.org'}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-[11px] text-steam-accent hover:underline flex items-center gap-1"
+                  className="min-h-11 whitespace-nowrap text-xs text-steam-accent hover:underline inline-flex items-center gap-1"
                 >
                   <span>Открыть трекер</span>
                   <ExternalLink className="w-3 h-3" />
                 </a>
               </div>
               <input
-                type="text"
+                id="rutracker-cookie"
+                type="password"
+                autoComplete="off"
                 value={settings.rutracker_cookie || ''}
                 onChange={(e) => handleChange('rutracker_cookie', e.target.value)}
                 placeholder={
                   cookieSource !== 'none'
-                    ? 'Сохранённая cookie скрыта (вставьте новую для замены)'
-                    : 'bb_session=0-4...; cf_clearance=CkZ... (или вся строка Cookie)'
+                    ? 'Вставить новую cookie'
+                    : 'Вставить cookie сессии'
                 }
                 className="w-full bg-steam-nav text-slate-100 font-mono text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
               />
-              <div className="text-[11px] text-slate-400 mt-1.5 space-y-1">
-                <p>
-                  Для обхода Cloudflare: вставьте <code>bb_session=...; cf_clearance=...</code> или скопируйте всю строку <code>Cookie</code> из вкладки <b>Сеть (Network)</b> DevTools браузера.
-                </p>
-                <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  <span className="text-steam-cyan font-medium">
+              <div className="text-xs text-slate-400 mt-2">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                  <span className="basis-full text-steam-cyan font-medium" aria-live="polite">
                     {settings.rutracker_cookie === ''
                       ? 'Cookie будет удалена при сохранении.'
-                      : cookieSource === 'personal'
+                      : settings.rutracker_cookie?.trim() ? 'Новая cookie ещё не сохранена.' : cookieSource === 'personal'
                         ? 'Используется личная cookie.'
                         : cookieSource === 'global'
                           ? 'Используется общая cookie администратора.'
                           : 'Cookie не настроена.'}
                   </span>
-                  {cookieSource !== 'none' && settings.rutracker_cookie !== '' && (
+                  {cookieSource !== 'none' && settings.rutracker_cookie === undefined && (
                     <>
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
@@ -632,7 +631,7 @@ export const Settings: React.FC = () => {
                             : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                         }`}
                       >
-                        {cookieMeta.hasSession ? 'bb_session ✓' : 'нет bb_session'}
+                         {cookieMeta.hasSession ? 'Cookie сессии ✓' : 'Нет cookie сессии'}
                       </span>
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
@@ -649,7 +648,7 @@ export const Settings: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleChange('rutracker_cookie', '')}
-                      className="text-[11px] font-medium text-red-400 hover:text-red-300 underline cursor-pointer ml-auto"
+                       className="basis-full min-h-11 text-left text-xs font-medium text-red-400 hover:text-red-300 underline cursor-pointer sm:basis-auto sm:ml-auto"
                     >
                       Удалить сохранённую cookie
                     </button>
@@ -658,45 +657,38 @@ export const Settings: React.FC = () => {
               </div>
             </div>
 
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+            <div className="grid min-w-0 gap-2 border-t border-steam-border/60 pt-4">
+                <label htmlFor="rutracker-user-agent" className="text-sm font-semibold text-slate-200 flex items-center gap-1.5">
                   <Globe className="w-3.5 h-3.5 text-steam-accent" />
-                  <span>User-Agent браузера (для Cloudflare)</span>
+                  <span>User-Agent браузера</span>
                 </label>
-                <button
-                  type="button"
-                  onClick={() => handleChange('rutracker_user_agent', navigator.userAgent)}
-                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-steam-accent hover:text-white transition-colors cursor-pointer bg-steam-accent/10 hover:bg-steam-accent/20 px-2.5 py-1 rounded-lg border border-steam-accent/30"
-                  title="Определить и вставить User-Agent текущего браузера"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  <span>Вставить текущий браузер</span>
-                </button>
-              </div>
-              <div className="relative">
                 <input
+                  id="rutracker-user-agent"
                   type="text"
                   value={settings.rutracker_user_agent || ''}
                   onChange={(e) => handleChange('rutracker_user_agent', e.target.value)}
-                  placeholder="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/..."
-                  className="w-full bg-steam-nav text-slate-100 font-mono text-xs rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue pr-20"
+                  placeholder="User-Agent не задан"
+                  className="w-full min-w-0 bg-steam-nav text-slate-100 font-mono text-xs rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
                 />
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <button type="button" onClick={() => handleChange('rutracker_user_agent', navigator.userAgent)}
+                  className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg border border-steam-accent/30 bg-steam-accent/10 px-3 text-xs font-semibold text-steam-accent hover:text-white">
+                  <Sparkles className="w-3.5 h-3.5" /> Текущий браузер
+                </button>
                 {settings.rutracker_user_agent && (
                   <button
                     type="button"
                     onClick={() => handleChange('rutracker_user_agent', '')}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-200"
+                    className="min-h-11 px-2 text-xs text-slate-400 hover:text-slate-200"
                     title="Очистить поле"
                   >
                     Сбросить
                   </button>
                 )}
               </div>
-              <p className="text-[11px] text-slate-400 mt-1">
-                Кука <code className="text-emerald-400">cf_clearance</code> от Cloudflare жестко привязана к точному User-Agent браузера, в котором она была получена. Если вы копируете куки из этого браузера, нажмите кнопку <b className="text-steam-accent">«Вставить текущий браузер»</b>.
-                {uaAutoSynced && <span className="text-emerald-400 block mt-0.5">User-Agent автоматически синхронизирован с текущим браузером под новую cookie.</span>}
-                {!isAdmin && <span className="text-steam-cyan block mt-0.5">Сохраняется в вашем персональном профиле (если используется общая cookie админа, применяется UA администратора).</span>}
+              <p className="text-xs leading-relaxed text-slate-400">
+                {uaAutoSynced && <span className="text-emerald-400 block">Подставлен User-Agent текущего браузера.</span>}
+                {isAdmin ? 'Используется с общей cookie.' : 'Для общей cookie используется User-Agent администратора.'}
               </p>
             </div>
 
@@ -796,10 +788,12 @@ export const Settings: React.FC = () => {
               <input
                 type="text"
                 value={settings.rutracker_url || 'https://rutracker.org'}
+                readOnly={!isAdmin}
                 onChange={(e) => handleChange('rutracker_url', e.target.value)}
                 placeholder="https://rutracker.org"
                 className="w-full bg-steam-nav text-slate-100 font-mono text-sm rounded-xl px-4 py-2.5 border border-steam-border focus:outline-none focus:border-steam-blue"
               />
+              {!isAdmin && <p className="mt-1 text-xs text-slate-400">Адрес задаёт администратор.</p>}
             </div>
           </div>
         </div>

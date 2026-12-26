@@ -81,14 +81,10 @@ export function decodeHtmlEntities(text: string): string {
 }
 
 /**
- * Formats and validates RuTracker base URL (supports per-user mirror with global fallback)
+ * Credentials may only be sent to the origin configured by the administrator.
  */
-export function getRutrackerBaseUrl(userId?: number): string {
-  const raw = (
-    userId
-      ? settingsQueries.getUserSetting(userId, 'rutracker_url', 'https://rutracker.org')
-      : settingsQueries.get('rutracker_url', 'https://rutracker.org')
-  ).trim();
+export function getRutrackerBaseUrl(): string {
+  const raw = settingsQueries.get('rutracker_url', 'https://rutracker.org').trim();
 
   if (!raw) return 'https://rutracker.org';
   try {
@@ -113,9 +109,9 @@ export function inspectCookieMeta(rawCookie: string): { hasSession: boolean; has
     return { hasSession: false, hasCfClearance: false };
   }
   const hasSession = raw.includes('=')
-    ? /(?:^|;\s*)(?:bb_session|bb_data)\s*=/.test(raw)
+    ? /(?:^|;\s*)(?:bb_session|bb_data)\s*=\s*[^;\s]+/.test(raw)
     : raw.length > 0;
-  const hasCfClearance = /(?:^|;\s*)cf_clearance\s*=/.test(raw);
+  const hasCfClearance = /(?:^|;\s*)cf_clearance\s*=\s*[^;\s]+/.test(raw);
   return { hasSession, hasCfClearance };
 }
 
@@ -206,10 +202,6 @@ export function saveDesktopUserAgentIfApplicable(incomingUa?: string, userId?: n
       settingsQueries.setUserSetting(userId, 'rutracker_user_agent', cleanUa);
     }
   }
-  const existingGlobalUa = (settingsQueries.get('rutracker_user_agent', '') || '').trim();
-  if (!existingGlobalUa) {
-    settingsQueries.set('rutracker_user_agent', cleanUa);
-  }
 }
 
 function buildChromiumClientHints(ua: string): Record<string, string> {
@@ -241,7 +233,7 @@ function buildChromiumClientHints(ua: string): Record<string, string> {
  * Common browser headers paired cleanly with the active cookie owner's User-Agent.
  */
 export function getBrowserHeaders(extraCookie?: string, customUa?: string, userId?: number) {
-  const baseUrl = getRutrackerBaseUrl(userId);
+  const baseUrl = getRutrackerBaseUrl();
   const cookieCtx = getRutrackerCookieContext(userId);
   const cookie = extraCookie || getRutrackerCookieHeader(userId);
 
@@ -334,12 +326,13 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
     };
   }
 
-  const baseUrl = getRutrackerBaseUrl(userId);
+  const baseUrl = getRutrackerBaseUrl();
   const encodedQuery = encodeWindows1251(cleanQ);
   const searchUrl = `${baseUrl}/forum/tracker.php?nm=${encodedQuery}`;
 
   try {
     const response = await axios.get(searchUrl, {
+      maxRedirects: 0,
       responseType: 'arraybuffer',
       timeout: 10000,
       headers: getBrowserHeaders(cookie, incomingUa, userId),
@@ -571,11 +564,12 @@ export function buildMagnetUri(btih: string, title?: string): string {
  */
 export async function getRutrackerMagnet(topicId: number, title?: string, userId?: number, incomingUa?: string): Promise<string> {
   const cookie = getRutrackerCookieHeader(userId);
-  const baseUrl = getRutrackerBaseUrl(userId);
+  const baseUrl = getRutrackerBaseUrl();
 
   // 1. Try scraping from viewtopic.php HTML
   try {
     const topicRes = await axios.get(`${baseUrl}/forum/viewtopic.php?t=${topicId}`, {
+      maxRedirects: 0,
       responseType: 'arraybuffer',
       timeout: 10000,
       headers: getBrowserHeaders(cookie, incomingUa, userId),
@@ -612,6 +606,7 @@ export async function getRutrackerMagnet(topicId: number, title?: string, userId
 
   const dlUrl = `${baseUrl}/forum/dl.php?t=${topicId}`;
   const dlRes = await axios.get(dlUrl, {
+    maxRedirects: 0,
     responseType: 'arraybuffer',
     timeout: 10000,
     headers: {
@@ -686,10 +681,11 @@ export async function downloadTorrentToQBit(
     throw new Error('RuTracker cookie не настроены');
   }
 
-  const baseUrl = getRutrackerBaseUrl(userId);
+  const baseUrl = getRutrackerBaseUrl();
   const dlUrl = `${baseUrl}/forum/dl.php?t=${topicId}`;
 
   const dlResponse = await axios.get(dlUrl, {
+    maxRedirects: 0,
     responseType: 'arraybuffer',
     timeout: 10000,
     headers: {
@@ -737,7 +733,7 @@ export async function downloadTorrentToQBit(
 export async function testRutrackerConnection(customUa?: string, userId?: number): Promise<{ success: boolean; message: string; username?: string }> {
   const cookie = getRutrackerCookieHeader(userId);
   const login = settingsQueries.get('rutracker_login', '').trim();
-  const baseUrl = getRutrackerBaseUrl(userId);
+  const baseUrl = getRutrackerBaseUrl();
 
   if (!cookie && !login) {
     return {
@@ -748,6 +744,7 @@ export async function testRutrackerConnection(customUa?: string, userId?: number
 
   try {
     const res = await axios.get(`${baseUrl}/forum/index.php`, {
+      maxRedirects: 0,
       responseType: 'arraybuffer',
       timeout: 10000,
       headers: getBrowserHeaders(cookie, customUa, userId),

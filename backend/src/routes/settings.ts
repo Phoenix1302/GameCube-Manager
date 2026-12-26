@@ -13,6 +13,7 @@ import {
   isDesktopUserAgent,
   getRutrackerCookieContext,
   inspectCookieMeta,
+  getRutrackerBaseUrl,
 } from '../services/rutracker.js';
 
 function buildUserSettingsPayload(userId: number) {
@@ -27,7 +28,7 @@ function buildUserSettingsPayload(userId: number) {
 
   return {
     settings: {
-      rutracker_url: userSettings.rutracker_url || settingsQueries.get('rutracker_url', 'https://rutracker.org'),
+      rutracker_url: getRutrackerBaseUrl(),
       rutracker_download_mode: userSettings.rutracker_download_mode || settingsQueries.get('rutracker_download_mode', 'magnet'),
       rutracker_user_agent: activeUa,
       steamgriddb_api_key: personalSgdbKey,
@@ -113,7 +114,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     }
 
     if (user.role === 'admin') {
-      const allowedUserSyncKeys = ['rutracker_cookie', 'rutracker_download_mode', 'rutracker_url', 'rutracker_user_agent'];
+      const allowedUserSyncKeys = ['rutracker_cookie', 'rutracker_download_mode', 'rutracker_user_agent'];
       for (const [key, value] of Object.entries(body)) {
         if (typeof value === 'string' && !key.startsWith('user:')) {
           settingsQueries.set(key, value.trim());
@@ -132,7 +133,6 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     const allowedKeys = [
       'rutracker_cookie',
       'rutracker_download_mode',
-      'rutracker_url',
       'rutracker_user_agent',
       'steamgriddb_api_key',
     ];
