@@ -250,6 +250,12 @@ fi
 if [[ ! -d $GAMES_DIR ]]; then
     install -d -o "$TARGET_UID" -g "$TARGET_GID" "$GAMES_DIR"
 fi
+# /mnt/game_data already exposes Games in the torrent container. Quadlet
+# treats Volume= as one value and handles systemd argument quoting itself.
+TORRENT_GAMES_VOL=
+if [[ -z $GAME_DATA_VOL ]]; then
+    TORRENT_GAMES_VOL="Volume=${GAMES_DIR}:${GAMES_DIR}:rw"
+fi
 echo -e "    ${GREEN}✔${NC} Third-party Games folder: ${CYAN}${GAMES_DIR}${NC}"
 
 
@@ -329,7 +335,7 @@ Image=localhost/gamecube-torrent:1.2.5
 Volume=${DOWNLOADS_DIR}:/downloads:rw
 Volume=${PROFILE_VOLUME}:/config:rw
 Volume=${CREDENTIAL_VOLUME}:/run/gamecube:rw
-Volume="${GAMES_DIR}:${GAMES_DIR}:rw"
+${TORRENT_GAMES_VOL}
 ${GAME_DATA_VOL}
 Environment=PUID=${TARGET_UID}
 Environment=PGID=${TARGET_GID}
@@ -420,7 +426,21 @@ fi
 
 if [[ $HEALTHY != true ]]; then echo 'New build did not pass health verification.' >&2; exit 1; fi
 podman exec gamecube-web node --input-type=module -e 'import {db} from "./dist/db/index.js"; if(db.pragma("quick_check",{simple:true})!=="ok") process.exit(1)'
-podman exec gamecube-torrent test -s /config/qBittorrent/config/qBittorrent.conf
+TORRENT_READY=false
+for i in {1..30}; do
+    if podman exec gamecube-torrent test -s /config/qBittorrent/config/qBittorrent.conf 2>/dev/null &&
+       podman exec gamecube-torrent curl --max-time 2 -fsS -o /dev/null http://127.0.0.1:8085/ 2>/dev/null; then
+        TORRENT_READY=true
+        break
+    fi
+    if systemctl is-failed --quiet gamecube-torrent.service; then break; fi
+    sleep 1
+done
+if [[ $TORRENT_READY != true ]]; then
+    echo 'qBittorrent did not become ready. Recent service messages before rollback:' >&2
+    journalctl -b -u gamecube-torrent.service -n 30 --no-pager >&2 || true
+    exit 1
+fi
 trap - EXIT
 
 LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")"
