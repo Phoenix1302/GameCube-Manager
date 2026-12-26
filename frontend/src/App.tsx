@@ -9,11 +9,11 @@ import { Footer } from './components/Footer';
 import { Discover } from './pages/Discover';
 import { Wishlist } from './pages/Wishlist';
 import { Torrents } from './pages/Torrents';
-import { SteamLibrary } from './pages/SteamLibrary';
+const SteamLibrary = React.lazy(() => import('./pages/SteamLibrary').then(module => ({ default: module.SteamLibrary })));
 import { Settings } from './pages/Settings';
-import { AdminMonitoring } from './pages/AdminMonitoring';
+const AdminMonitoring = React.lazy(() => import('./pages/AdminMonitoring').then(module => ({ default: module.AdminMonitoring })));
 import { AdminFiles } from './pages/AdminFiles';
-import { AdminTerminal } from './pages/AdminTerminal';
+const AdminTerminal = React.lazy(() => import('./pages/AdminTerminal').then(module => ({ default: module.AdminTerminal })));
 import { AdminUsers } from './pages/AdminUsers';
 import { Login } from './pages/Login';
 import { Setup } from './pages/Setup';
@@ -41,7 +41,7 @@ const ProtectedLayout: React.FC = () => {
     <div className="min-h-screen bg-steam-dark flex flex-col text-slate-100">
       <Navbar />
       <main className="flex-1">
-        <Outlet />
+        <React.Suspense fallback={<p>Загрузка страницы…</p>}><Outlet /></React.Suspense>
       </main>
       <Footer />
     </div>

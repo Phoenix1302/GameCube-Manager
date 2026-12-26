@@ -1,6 +1,6 @@
 {
   "name": "gamecube-manager-backend",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Backend for GameCube-Manager web control panel",
   "type": "module",
   "main": "dist/server.js",
@@ -8,7 +8,8 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
-    "test:security": "tsx tests/test_files_security.ts"
+    "test:security": "tsx tests/test_files_security.ts",
+    "test:upgrade": "tsx tests/test_upgrade.ts"
   },
   "dependencies": {
     "@fastify/cors": "^9.0.1",

@@ -53,7 +53,6 @@ export const Settings: React.FC = () => {
     cache_max_age_days: '14',
     cache_auto_clean: 'true',
     rutracker_url: 'https://rutracker.org',
-    rutracker_cookie: '',
     rutracker_user_agent: '',
     rutracker_login: '',
     rutracker_password: '',
@@ -66,6 +65,7 @@ export const Settings: React.FC = () => {
   const [showRuPass, setShowRuPass] = useState(false);
   const [showSgdbKey, setShowSgdbKey] = useState(false);
   const [hasGlobalSgdbKey, setHasGlobalSgdbKey] = useState(false);
+  const [cookieSource, setCookieSource] = useState('none');
 
   // Cache stats & cleaning states
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
@@ -150,8 +150,9 @@ export const Settings: React.FC = () => {
     try {
       setLoading(true);
       const res = await api.get('/settings');
+      setCookieSource(res.data.cookieSource);
       if (res.data.settings) {
-        setSettings((prev) => ({ ...prev, ...res.data.settings }));
+        setSettings(res.data.settings);
       }
       if (typeof res.data.steamgriddbHasGlobalKey === 'boolean') {
         setHasGlobalSgdbKey(res.data.steamgriddbHasGlobalKey);
@@ -167,11 +168,22 @@ export const Settings: React.FC = () => {
     setSettings((prev) => ({ ...prev, [key]: value }));
   };
 
+  const saveSettings = async () => {
+    const res = await api.post('/settings', settings);
+    setCookieSource(res.data.cookieSource);
+    setSettings(previous => {
+      if (previous.rutracker_cookie !== settings.rutracker_cookie) return previous;
+      const { rutracker_cookie, ...rest } = previous;
+      return rest;
+    });
+    return res;
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
       setSaving(true);
-      const res = await api.post('/settings', settings);
+      const res = await saveSettings();
       if (typeof res.data?.steamgriddbHasGlobalKey === 'boolean') {
         setHasGlobalSgdbKey(res.data.steamgriddbHasGlobalKey);
       }
@@ -225,7 +237,7 @@ export const Settings: React.FC = () => {
     setRutrackerResult(null);
     try {
       // First save current settings
-      await api.post('/settings', settings);
+      await saveSettings();
       const res = await api.post('/rutracker/test');
       setRutrackerResult({
         success: res.data.success,
@@ -260,7 +272,7 @@ export const Settings: React.FC = () => {
           </h1>
           <div className="flex flex-wrap items-center gap-2 mt-1">
             <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-steam-cyan/15 text-steam-cyan border border-steam-cyan/30">
-              v1.2.4
+              v1.2.5
             </span>
             <span className="text-sm text-slate-400">
               {isAdmin
@@ -551,8 +563,9 @@ export const Settings: React.FC = () => {
               />
               <p className="text-[11px] text-slate-400 mt-1">
                 Для обхода Cloudflare: вставьте <code>bb_session=...; cf_clearance=...</code> или скопируйте всю строку <code>Cookie</code> из вкладки <b>Сеть (Network)</b> DevTools браузера.
-                {!isAdmin && <span className="text-steam-cyan block mt-0.5">Ваши cookie хранятся строго в вашем личном профиле.</span>}
+                <span className="text-steam-cyan block mt-0.5">{settings.rutracker_cookie === '' ? 'Cookie будет удалена при сохранении.' : cookieSource === 'personal' ? 'Используется личный аккаунт.' : cookieSource === 'global' ? 'Используется общий аккаунт.' : 'Аккаунт не настроен.'}</span>
               </p>
+              {(cookieSource === 'personal' || (isAdmin && cookieSource === 'global')) && <button type="button" onClick={() => handleChange('rutracker_cookie', '')}>Удалить сохранённую cookie</button>}
             </div>
 
             <div>

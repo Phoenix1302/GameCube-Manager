@@ -1,8 +1,7 @@
-version: '3.8'
-
 services:
   gamecube-web:
-    image: localhost/gamecube-manager:1.2.4
+    image: localhost/gamecube-manager:1.2.5
+    build: ..
     container_name: gamecube-web
     restart: unless-stopped
     environment:
@@ -14,25 +13,33 @@ services:
       - QBITTORRENT_URL=http://gamecube-torrent:8085
     volumes:
       - gamecube-data:/app/backend/data
+      - gamecube-credentials:/run/gamecube:ro
+      - gamecube-downloads:/downloads
       - /:/host_root:ro
     # Notice: port 3000 is NOT mapped to the host, only accessible within the internal network
     expose:
       - "3000"
 
   gamecube-torrent:
-    image: localhost/gamecube-torrent:1.2.4
+    image: localhost/gamecube-torrent:1.2.5
+    build: ./qbittorrent
     container_name: gamecube-torrent
     restart: unless-stopped
     volumes:
       - gamecube-downloads:/downloads
       - gamecube-torrent-config:/config
+      - gamecube-credentials:/run/gamecube
     expose:
       - "8085"
       - "6882"
 
   gamecube-proxy:
-    image: localhost/gamecube-proxy:1.2.4
+    image: localhost/gamecube-proxy:1.2.5
+    build: ./nginx
     container_name: gamecube-proxy
+    environment:
+      WEB_UPSTREAM: gamecube-web:3000
+      QBT_UPSTREAM: gamecube-torrent:8085
     restart: unless-stopped
     ports:
       - "80:80"
@@ -41,8 +48,10 @@ services:
       - gamecube-certs:/etc/nginx/certs
     depends_on:
       - gamecube-web
+      - gamecube-torrent
 
 volumes:
+  gamecube-credentials:
   gamecube-data:
   gamecube-certs:
   gamecube-downloads:

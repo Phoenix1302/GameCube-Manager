@@ -3,7 +3,7 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config.js';
-import { settingsQueries } from '../db/index.js';
+import { registerTicket, checkTicket, trackSocket } from '../middleware/socketAuth.js';
 
 let nodePty: any = null;
 let nodePtyChecked = false;
@@ -111,7 +111,9 @@ export async function terminalRoutes(fastify: FastifyInstance) {
   // Preload node-pty
   await getNodePty();
 
-  fastify.get('/ws', { websocket: true }, (socket, req) => {
+  registerTicket(fastify, 'terminal');
+  fastify.get('/ws', { websocket: true, preValidation: checkTicket('terminal') }, (socket, req) => {
+    trackSocket(socket, req);
     const execConfig = getShellExecution();
 
     let ptyProcess: any = null;
@@ -168,6 +170,7 @@ export async function terminalRoutes(fastify: FastifyInstance) {
           socket.close();
         }
       });
+      fallbackProcess.on('error', () => socket.close());
     }
 
     // Handle incoming messages from xterm.js

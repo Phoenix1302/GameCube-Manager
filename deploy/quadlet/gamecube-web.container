@@ -6,11 +6,13 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-web
 Pod=gamecube.pod
-Image=localhost/gamecube-manager:1.2.4
+Image=localhost/gamecube-manager:1.2.5
 PodmanArgs=--pid=host
 Volume=/:/host_root:rslave
 Volume=/mnt/game_data:/mnt/game_data:rw
 Volume=gamecube-data:/app/backend/data:rw
+Volume=gamecube-credentials:/run/gamecube:ro
+Volume=/mnt/game_data/Downloads:/downloads:rw
 Environment=PORT=3000
 Environment=HOST=127.0.0.1
 Environment=NODE_ENV=production

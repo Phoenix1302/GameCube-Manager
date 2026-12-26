@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { adminSocket } from '../services/api';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -17,6 +18,7 @@ export const AdminTerminal: React.FC = () => {
   const xtermInstance = useRef<XTerm | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const connection = useRef<AbortController>();
   const [connected, setConnected] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
 
@@ -56,7 +58,7 @@ export const AdminTerminal: React.FC = () => {
     term.loadAddon(webLinksAddon);
     term.open(terminalRef.current);
 
-    setTimeout(() => {
+    const fitTimer = setTimeout(() => {
       fitAddon.fit();
     }, 100);
 
@@ -77,6 +79,8 @@ export const AdminTerminal: React.FC = () => {
     window.addEventListener('resize', handleResize);
 
     return () => {
+      clearTimeout(fitTimer);
+      connection.current?.abort();
       window.removeEventListener('resize', handleResize);
       if (wsRef.current) {
         wsRef.current.close();
@@ -85,11 +89,18 @@ export const AdminTerminal: React.FC = () => {
     };
   }, []);
 
-  const connectTerminalWs = (term: XTerm, fitAddon: FitAddon) => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/api/terminal/ws`;
-
-    const ws = new WebSocket(wsUrl);
+  const connectTerminalWs = async (term: XTerm, fitAddon: FitAddon) => {
+    connection.current?.abort();
+    wsRef.current?.close();
+    const controller = new AbortController();
+    connection.current = controller;
+    let ws: WebSocket;
+    try {
+      ws = await adminSocket('terminal', controller.signal);
+    } catch {
+      if (!controller.signal.aborted) term.writeln('Не удалось открыть сессию терминала.');
+      return;
+    }
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -109,6 +120,8 @@ export const AdminTerminal: React.FC = () => {
     };
 
     ws.onclose = () => {
+      input.dispose();
+      if (controller.signal.aborted) return;
       setConnected(false);
       term.writeln('\r\n\x1b[1;31m[Соединение с терминалом закрыто]\x1b[0m');
     };
@@ -119,7 +132,7 @@ export const AdminTerminal: React.FC = () => {
     };
 
     // User typing input to terminal
-    term.onData((data) => {
+    const input = term.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(data);
       }

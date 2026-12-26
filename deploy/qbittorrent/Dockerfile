@@ -6,12 +6,14 @@ RUN apk add --no-cache \
     curl \
     tzdata \
     ca-certificates \
+    python3 \
     su-exec
 
 RUN mkdir -p /config /downloads /defaults
 
 COPY qBittorrent.conf /defaults/qBittorrent.conf
 COPY entrypoint.sh /entrypoint.sh
+COPY configure.py /configure.py
 
 RUN chmod +x /entrypoint.sh && \
     chmod -R 777 /config /downloads /defaults

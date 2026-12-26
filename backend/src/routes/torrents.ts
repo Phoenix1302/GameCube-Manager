@@ -3,6 +3,11 @@ import axios, { AxiosInstance } from 'axios';
 import { settingsQueries } from '../db/index.js';
 import { config } from '../config.js';
 import { authenticate } from '../middleware/auth.js';
+import { qbPassword } from '../services/qbCredentials.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 let qbCookie: string | null = null;
 
@@ -10,7 +15,7 @@ function getQBitConfig() {
   return {
     url: settingsQueries.get('qbittorrent_url', config.qbittorrent.url).replace(/\/+$/, ''),
     username: settingsQueries.get('qbittorrent_user', config.qbittorrent.username),
-    password: settingsQueries.get('qbittorrent_pass', config.qbittorrent.password),
+    password: qbPassword(),
   };
 }
 
@@ -172,34 +177,35 @@ export async function torrentsRoutes(fastify: FastifyInstance) {
 
   // Add torrent by uploading .torrent file
   fastify.post('/upload', async (request, reply) => {
+    const temp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gamecube-torrent-'));
+    const staged = path.join(temp, 'upload');
     try {
-      const parts = request.parts();
-      let fileBuffer: Buffer | null = null;
+      const parts = request.parts({ limits: { files: 1, fileSize: 8 * 1024 * 1024 } });
       let filename = '';
+      let savePath = '';
 
       for await (const part of parts) {
         if (part.type === 'file') {
           filename = part.filename;
-          const chunks: Buffer[] = [];
-          for await (const chunk of part.file) {
-            chunks.push(chunk);
-          }
-          fileBuffer = Buffer.concat(chunks);
+          await pipeline(part.file, fs.createWriteStream(staged));
+          if (part.file.truncated) return reply.code(413).send({ error: 'Torrent metadata exceeds 8 MiB' });
+        } else if (part.fieldname === 'savepath' && typeof part.value === 'string') {
+          savePath = part.value.trim();
         }
       }
 
-      if (!fileBuffer) {
+      if (!filename) {
         return reply.status(400).send({ error: 'No .torrent file uploaded' });
       }
 
       const client = await getClient();
-      const { url } = getQBitConfig();
 
       const FormData = (await import('form-data')).default;
       const form = new FormData();
-      form.append('torrents', fileBuffer, { filename });
+      form.append('torrents', fs.createReadStream(staged), { filename });
+      if (savePath) form.append('savepath', savePath);
 
-      await axios.post(`${url}/api/v2/torrents/add`, form, {
+      await client.post('/api/v2/torrents/add', form, {
         headers: {
           ...form.getHeaders(),
           Cookie: qbCookie || '',
@@ -208,7 +214,9 @@ export async function torrentsRoutes(fastify: FastifyInstance) {
 
       return { message: 'Torrent file uploaded and added to qBittorrent' };
     } catch (err: any) {
-      return reply.status(500).send({ error: `Failed to upload torrent: ${err.message}` });
+      return reply.status(err.statusCode || 502).send({ error: `Failed to upload torrent: ${err.message}` });
+    } finally {
+      await fs.promises.rm(temp, { recursive: true, force: true });
     }
   });
 

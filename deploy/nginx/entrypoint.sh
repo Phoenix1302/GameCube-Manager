@@ -1,5 +1,7 @@
 #!/bin/sh
 set -e
+export WEB_UPSTREAM="${WEB_UPSTREAM:-127.0.0.1:3000}" QBT_UPSTREAM="${QBT_UPSTREAM:-127.0.0.1:8085}"
+envsubst '${WEB_UPSTREAM} ${QBT_UPSTREAM}' < /etc/nginx/gamecube.template > /etc/nginx/nginx.conf
 
 CERT_DIR="/etc/nginx/certs"
 CERT_FILE="$CERT_DIR/gamecube.crt"

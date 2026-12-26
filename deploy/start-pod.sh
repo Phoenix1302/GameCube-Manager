@@ -52,16 +52,58 @@ echo "    - Steam Userdata: ${STEAM_USERDATA_PATH}"
 echo "    - Downloads Dir:  ${DOWNLOADS_DIR}"
 
 # Stop and remove existing pod if running
+data_volume=gamecube-data
+cert_volume=gamecube-certs
+profile_volume=gamecube-torrent-config
+credential_volume=gamecube-credentials
+for image in manager proxy torrent; do
+    if ! podman image exists "localhost/gamecube-${image}:1.2.5"; then
+        root=$(cd "$(dirname "$0")/.." && pwd)
+        case "$image" in
+            manager) context=$root ;;
+            proxy) context="$root/deploy/nginx" ;;
+            torrent) context="$root/deploy/qbittorrent" ;;
+        esac
+        podman build -t "localhost/gamecube-${image}:1.2.5" "$context"
+    fi
+done
 if podman pod exists "${POD_NAME}"; then
-    echo "==> Stopping and removing existing pod '${POD_NAME}'..."
-    podman pod stop "${POD_NAME}" || true
-    podman pod rm -f "${POD_NAME}" || true
+    for spec in 'gamecube-web /app/backend/data data_volume' 'gamecube-torrent /config profile_volume' 'gamecube-proxy /etc/nginx/certs cert_volume' 'gamecube-web /run/gamecube credential_volume'; do
+        read -r name target variable <<< "$spec"
+        current=$(podman inspect --format "{{range .Mounts}}{{if eq .Destination \"$target\"}}{{.Name}}{{end}}{{end}}" "$name")
+        if [[ -z $current && $variable == credential_volume ]]; then continue; fi
+        [[ -n $current ]] || { echo "Unexpected $target storage; previous pod retained." >&2; exit 1; }
+        printf -v "$variable" '%s' "$current"
+    done
+    DOWNLOADS_DIR=$(podman inspect --format '{{range .Mounts}}{{if eq .Destination "/downloads"}}{{.Source}}{{end}}{{end}}' "$TORRENT_CONTAINER")
+    [[ -d $DOWNLOADS_DIR ]] || { echo 'Missing previous downloads directory' >&2; exit 1; }
+    backup=$(mktemp -d "${HOME}/gamecube-rollback.XXXXXXXX")
+    rollback_pod="gamecube-rollback-${backup##*.}"
+    echo "==> Preparing rollback in $backup"
+    podman pod stop "${POD_NAME}"
+    original_removed=false
+    rollback() {
+        trap - EXIT
+        if [[ $original_removed == true ]]; then
+            if podman pod exists "$POD_NAME"; then podman pod rm -f "$POD_NAME"; fi
+            podman pod start "$rollback_pod"
+        else podman pod start "$POD_NAME"; fi
+    }
+    trap 'status=$?; if ((status)); then rollback; fi' EXIT
+    for variable in data_volume cert_volume profile_volume credential_volume; do
+        old_volume=${!variable}
+        next_volume="gamecube-${variable}-${backup##*.}"
+        podman volume create "$next_volume" >/dev/null
+        if podman volume exists "$old_volume"; then podman volume export "$old_volume" | podman volume import "$next_volume" -; fi
+        printf -v "$variable" '%s' "$next_volume"
+    done
+    # Keep old configuration and image IDs independently of mutable release tags.
+    podman pod clone --name "$rollback_pod" "$POD_NAME"
+    podman pod rm "${POD_NAME}"
+    original_removed=true
 fi
 
-# Create named volumes for data persistence if not existing
-podman volume create gamecube-data >/dev/null 2>&1 || true
-podman volume create gamecube-certs >/dev/null 2>&1 || true
-podman volume create gamecube-torrent-config >/dev/null 2>&1 || true
+# Podman creates missing named volumes on the first run.
 
 # 1. Create shared Pod with published external ports
 echo "==> Creating Podman Pod '${POD_NAME}'..."
@@ -81,14 +123,16 @@ podman run -d \
     --restart=always \
     --security-opt label=disable \
     -v "/:/host_root:rslave" \
-    -v "gamecube-data:/app/backend/data:rw" \
+    -v "${data_volume}:/app/backend/data:rw" \
+    -v "${credential_volume}:/run/gamecube:ro" \
+    -v "${DOWNLOADS_DIR}:/downloads:rw" \
     -e PORT=3000 \
     -e HOST=127.0.0.1 \
     -e NODE_ENV=production \
     -e HOST_ROOT=/host_root \
     -e STEAM_USERDATA_PATH="${STEAM_USERDATA_PATH}" \
     -e QBITTORRENT_URL=http://127.0.0.1:8085 \
-    localhost/gamecube-manager:1.2.4
+    localhost/gamecube-manager:1.2.5
 
 # 3. Run Headless qBittorrent inside the Pod
 echo "==> Starting Headless qBittorrent container '${TORRENT_CONTAINER}'..."
@@ -98,8 +142,9 @@ podman run -d \
     --restart=always \
     --security-opt label=disable \
     -v "${DOWNLOADS_DIR}:/downloads:rw" \
-    -v "gamecube-torrent-config:/config:rw" \
-    localhost/gamecube-torrent:1.2.4
+    -v "${profile_volume}:/config:rw" \
+    -v "${credential_volume}:/run/gamecube:rw" \
+    localhost/gamecube-torrent:1.2.5
 
 # 4. Run Nginx Reverse Proxy with SSL inside the Pod
 echo "==> Starting Nginx SSL proxy container '${PROXY_CONTAINER}'..."
@@ -107,8 +152,12 @@ podman run -d \
     --name "${PROXY_CONTAINER}" \
     --pod "${POD_NAME}" \
     --restart=always \
-    -v "gamecube-certs:/etc/nginx/certs:rw" \
-    localhost/gamecube-proxy:1.2.4
+    -v "${cert_volume}:/etc/nginx/certs:rw" \
+    localhost/gamecube-proxy:1.2.5
+
+health=$(curl --retry 15 --retry-all-errors --retry-delay 1 --fail --silent --show-error "http://127.0.0.1:${HTTP_PORT}/api/health")
+[[ $health == *'"version":"1.2.5"'* ]] || { echo 'Unexpected release from proxy' >&2; exit 1; }
+trap - EXIT
 
 LAN_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")
 

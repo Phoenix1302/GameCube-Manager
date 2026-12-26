@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { EventEmitter } from 'node:events';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
@@ -11,6 +12,7 @@ if (!fs.existsSync(dbDir)) {
 }
 
 export const db = new Database(config.dbPath);
+export const sessionChanges = new EventEmitter();
 
 // Enable WAL mode for high concurrency, memory-backed temp store, and 64MB cache
 db.pragma('journal_mode = WAL');
@@ -23,6 +25,7 @@ export interface UserRow {
   id: number;
   username: string;
   password_hash: string;
+  session_version: number;
   role: 'admin' | 'user';
   created_at: string;
 }
@@ -123,8 +126,6 @@ export function initDb() {
     );
     CREATE INDEX IF NOT EXISTS idx_browse_cache_expires ON browse_cache(expires_at);
 
-    -- Clear stale or corrupted browse cache on startup so fresh direct CDN URLs are fetched
-    DELETE FROM browse_cache;
 
     CREATE TABLE IF NOT EXISTS image_cache (
       cache_key TEXT PRIMARY KEY,
@@ -149,6 +150,7 @@ export function initDb() {
     steam_userdata_path: config.steamUserDataPath,
     steam_library_path: config.steamLibraryPath,
     custom_games_path: config.customGamesPath,
+    downloads_path: process.env.DOWNLOADS_PATH || (fs.existsSync('/downloads') ? '/downloads' : '/mnt/game_data/Downloads'),
     host_root: config.hostRoot,
     cache_max_size_mb: '500',
     cache_max_age_days: '14',
@@ -178,13 +180,11 @@ export function initDb() {
     `);
   } catch {}
 
-  // Flush stale browse_cache and game_cache from earlier builds to heal image URLs
-  try {
-    db.exec(`
-      DELETE FROM browse_cache;
-      DELETE FROM game_cache;
-    `);
-  } catch {}
+  const columns = db.pragma('table_info(users)') as { name: string }[];
+  if (!columns.some(column => column.name === 'session_version')) {
+    db.exec('ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0');
+  }
+  gameCacheQueries.cleanupExpired();
 
   // Check if system has been initialized with an administrator
   if (isSystemInitialized()) {
@@ -216,7 +216,7 @@ export const userQueries = {
     return db.prepare('SELECT * FROM users WHERE username = ?').get(username) as UserRow | undefined;
   },
   getById: (id: number): UserRow | undefined => {
-    return db.prepare('SELECT id, username, role, created_at FROM users WHERE id = ?').get(id) as UserRow | undefined;
+    return db.prepare('SELECT id, username, role, created_at, session_version FROM users WHERE id = ?').get(id) as UserRow | undefined;
   },
   list: (): Omit<UserRow, 'password_hash'>[] => {
     return db.prepare('SELECT id, username, role, created_at FROM users ORDER BY id ASC').all() as Omit<UserRow, 'password_hash'>[];
@@ -226,15 +226,18 @@ export const userQueries = {
     return Number(result.lastInsertRowid);
   },
   updatePassword: (id: number, passwordHash: string): boolean => {
-    const result = db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, id);
+    const result = db.prepare('UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?').run(passwordHash, id);
+    if (result.changes) sessionChanges.emit('revoke', id);
     return result.changes > 0;
   },
   updateRole: (id: number, role: 'admin' | 'user'): boolean => {
-    const result = db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, id);
+    const result = db.prepare('UPDATE users SET role = ?, session_version = session_version + 1 WHERE id = ? AND role != ?').run(role, id, role);
+    if (result.changes) sessionChanges.emit('revoke', id);
     return result.changes > 0;
   },
   delete: (id: number): boolean => {
     const result = db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    if (result.changes) sessionChanges.emit('revoke', id);
     return result.changes > 0;
   },
 };
@@ -298,7 +301,7 @@ export const settingsQueries = {
     return result;
   },
   getAll: (): Record<string, string> => {
-    const rows = db.prepare('SELECT key, value FROM settings').all() as SettingRow[];
+    const rows = db.prepare("SELECT key, value FROM settings WHERE key NOT LIKE 'user:%'").all() as SettingRow[];
     const result: Record<string, string> = {};
     for (const row of rows) {
       result[row.key] = row.value;

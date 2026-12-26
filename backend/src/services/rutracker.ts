@@ -3,6 +3,7 @@ import FormData from 'form-data';
 import crypto from 'crypto';
 import { settingsQueries } from '../db/index.js';
 import { config } from '../config.js';
+import { qbPassword } from './qbCredentials.js';
 
 export interface RutrackerRelease {
   id: number;
@@ -390,7 +391,7 @@ export async function searchRutracker(query: string, userId?: number, incomingUa
 async function getQBitClient() {
   const qbUrl = settingsQueries.get('qbittorrent_url', config.qbittorrent.url).replace(/\/+$/, '');
   const username = settingsQueries.get('qbittorrent_user', config.qbittorrent.username);
-  const password = settingsQueries.get('qbittorrent_pass', config.qbittorrent.password);
+  const password = qbPassword();
 
   const client = axios.create({
     baseURL: qbUrl,

@@ -1,4 +1,4 @@
-# GameCube-Manager 🎮 (v1.2.4 Release)
+# GameCube-Manager 🎮 (v1.2.5 Release)
 
 Полнофункциональная веб-панель управления и игровой портал для кастомной Steam Machine на базе **Fedora Linux / Fedora Silverblue / Bazzite + KDE Plasma + SteamOS helper scripts**.
 
@@ -49,11 +49,11 @@ chmod +x install.sh uninstall.sh
 ```
 
 **Что делает `install.sh` автоматически:**
-1. Проверяет и настраивает разрешение непривилегированным пользователям занимать порты 80/443 (`net.ipv4.ip_unprivileged_port_start=80`).
+1. Запрашивает `sudo` для системных Podman и systemd.
 2. Открывает порты в `firewalld` (80, 443, 6882).
 3. Автоматически находит Steam userdata (`~/.local/share/Steam/userdata`) и емкие накопители для загрузок (например, `/mnt/game_data/Downloads`).
 4. Собирает контейнеры (`gamecube-manager`, `gamecube-proxy`, `gamecube-torrent`).
-5. Устанавливает **systemd Quadlets** в `~/.config/containers/systemd/` и включает `loginctl enable-linger $USER` для старта при включении ПК без входа в графическую сессию.
+5. Устанавливает системные Quadlet в `/etc/containers/systemd/` для автозапуска без входа в графическую сессию.
 6. Запускает службу `gamecube-pod.service` и выводит локальный IP для доступа.
 
 ---
@@ -62,16 +62,16 @@ chmod +x install.sh uninstall.sh
 
 ```bash
 # Статус работы
-systemctl --user status gamecube-pod.service
+sudo systemctl status gamecube-pod.service
 
 # Перезапуск
-systemctl --user restart gamecube-pod.service
+sudo systemctl restart gamecube-pod.service
 
 # Остановка
-systemctl --user stop gamecube-pod.service
+sudo systemctl stop gamecube-pod.service
 
 # Просмотр логов веб-панели
-journalctl --user -u gamecube-web.service -f
+sudo journalctl -u gamecube-web.service -f
 
 # Полное удаление службы (игры и загрузки сохраняются)
 ./uninstall.sh
@@ -80,6 +80,14 @@ journalctl --user -u gamecube-web.service -f
 ---
 
 ## Ручные способы запуска
+
+`install.sh` собирает образы сам. Скрипты `start-pod.sh` и `start-pod.ps1` собирают недостающие образы; для Compose используйте `up --build`. Для `podman play kube` сначала соберите `localhost/gamecube-manager:1.2.5` из корня проекта, `localhost/gamecube-proxy:1.2.5` из `deploy/nginx` и `localhost/gamecube-torrent:1.2.5` из `deploy/qbittorrent` в том же хранилище Podman.
+
+**Обновление системной установки:** обновите исходники и снова выполните `./install.sh`. Перед переключением скрипт останавливает старые сервисы и копирует их постоянные тома в новые, сохраняет старые образы и Quadlet в `/var/backups/gamecube-update.*`. Файлы скачанных игр остаются в прежнем каталоге. Если запуск или проверка новой версии не удаются, установщик пытается восстановить прежнюю службу. Не удаляйте предыдущие тома до проверки данных. После замены стандартного JWT-ключа войдите один раз заново; учётные записи остаются прежними.
+
+Образ 1.2.5 хранит автоматически созданный ключ в томе данных (`jwt.key`); явно заданный `JWT_SECRET` имеет приоритет. Для встроенного qBittorrent создаётся отдельный пароль; его может посмотреть администратор в настройках панели. Личные и общие cookie RuTracker используются на сервере. Загрузка метаданных `.torrent` ограничена 8 МиБ, загрузки файлов в файловом менеджере — 1 ГиБ.
+
+Если старая установка была создана через `podman play kube` с `emptyDir`, **не выполняйте `--down` до переноса данных**: сначала остановите контейнеры и сохраните `/app/backend/data`, `/config`, `/downloads` и `/etc/nginx/certs` в соответствующие постоянные тома. Изменение YAML само по себе не переносит прежние `emptyDir`.
 
 ### Способ 1: Скрипт Podman Pod (без systemd)
 ```bash
@@ -100,7 +108,7 @@ podman play kube --down deploy/pod.yaml
 
 ### Способ 3: Docker Compose
 ```bash
-docker compose -f deploy/docker-compose.yml up -d
+docker compose -f deploy/docker-compose.yml up --build -d
 ```
 
 ### Способ 4: Windows PowerShell
@@ -112,5 +120,6 @@ docker compose -f deploy/docker-compose.yml up -d
 
 ## Доступ к панели
 После старта откройте в браузере:
+- **Домашняя сеть**: `http://<ip-вашей-машины>` без сертификата. Если явно выбрать HTTPS, панель остаётся на HTTPS.
 - **HTTPS**: `https://<ip-вашей-машины>` или `https://localhost` (подтвердите самоподписанный сертификат при первом входе).
 - **Первичная настройка**: перейдите на `/setup` и задайте имя и пароль администратора.

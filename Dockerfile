@@ -2,7 +2,7 @@
 FROM docker.io/library/node:20-alpine AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
-RUN npm install --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
@@ -14,7 +14,8 @@ RUN apk add --no-cache python3 make g++ bash curl tar xz
 
 COPY backend/package*.json ./backend/
 WORKDIR /app/backend
-RUN npm install --no-audit --no-fund
+RUN npm_config_build_from_source=true npm_config_nodedir=/usr/local npm ci --no-audit --no-fund \
+    && node -e "new (require('better-sqlite3'))(':memory:').close(); require('node-pty')"
 
 COPY backend/ ./
 RUN npm run build

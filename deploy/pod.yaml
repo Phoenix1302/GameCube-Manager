@@ -9,7 +9,7 @@ spec:
   # 1. Web Application: Runs strictly on localhost inside the pod network
   # Port 3000 is NOT published to the host, preventing direct unencrypted access.
   - name: gamecube-web
-    image: localhost/gamecube-manager:1.2.4
+    image: localhost/gamecube-manager:1.2.5
     env:
     - name: PORT
       value: "3000"
@@ -26,21 +26,28 @@ spec:
     volumeMounts:
     - name: gamecube-data
       mountPath: /app/backend/data
+    - name: gamecube-downloads
+      mountPath: /downloads
+    - name: credentials
+      mountPath: /run/gamecube
+      readOnly: true
     - name: host-root
       mountPath: /host_root
 
   # 2. Headless qBittorrent: Runs strictly on internal localhost:8085 inside the pod network
   - name: gamecube-torrent
-    image: localhost/gamecube-torrent:1.2.4
+    image: localhost/gamecube-torrent:1.2.5
     volumeMounts:
     - name: gamecube-downloads
       mountPath: /downloads
     - name: gamecube-torrent-config
       mountPath: /config
+    - name: credentials
+      mountPath: /run/gamecube
 
   # 3. Nginx Reverse Proxy with SSL (Self-signed SAN certs, HTTP->HTTPS redirect & WebSocket)
   - name: gamecube-proxy
-    image: localhost/gamecube-proxy:1.2.4
+    image: localhost/gamecube-proxy:1.2.5
     ports:
     - containerPort: 80
       hostPort: 80
@@ -54,12 +61,14 @@ spec:
 
   volumes:
   - name: gamecube-data
-    emptyDir: {}
+    persistentVolumeClaim: {claimName: gamecube-data}
   - name: gamecube-downloads
-    emptyDir: {}
+    persistentVolumeClaim: {claimName: gamecube-downloads}
   - name: gamecube-torrent-config
-    emptyDir: {}
+    persistentVolumeClaim: {claimName: gamecube-torrent-config}
   - name: nginx-certs
-    emptyDir: {}
+    persistentVolumeClaim: {claimName: gamecube-certs}
+  - name: credentials
+    persistentVolumeClaim: {claimName: gamecube-credentials}
   - name: host-root
-    emptyDir: {}
+    hostPath: {path: /, type: Directory}

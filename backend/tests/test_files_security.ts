@@ -92,6 +92,8 @@ async function main() {
   await app.ready();
 
   // Generate tokens
+  db.prepare('INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, ?)').run(1, 'admin', 'unused', 'admin');
+  db.prepare('INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, ?)').run(2, 'testuser', 'unused', 'user');
   const adminToken = app.jwt.sign({ id: 1, username: 'admin', role: 'admin' });
   const userToken = app.jwt.sign({ id: 2, username: 'testuser', role: 'user' });
 

@@ -1,7 +1,9 @@
 import { FastifyInstance } from 'fastify';
 import si from 'systeminformation';
 import fs from 'fs';
-import { authenticate } from '../middleware/auth.js';
+import { requireAdmin } from '../middleware/auth.js';
+import { registerTicket, checkTicket, trackSocket } from '../middleware/socketAuth.js';
+import type { WebSocket } from 'ws';
 
 interface NetPrevRecord {
   rx_bytes: number;
@@ -306,42 +308,40 @@ export async function getSystemStatsPayload() {
 
 export async function systemRoutes(fastify: FastifyInstance) {
   // Snapshot HTTP stats
-  fastify.get('/stats', { preHandler: [authenticate] }, async () => {
+  fastify.get('/stats', { preHandler: [requireAdmin] }, async () => {
     return await getSystemStatsPayload();
   });
 
   // WebSocket real-time stream
-  fastify.get('/stream', { websocket: true }, (socket, req) => {
-    // Optional token auth verification via query param or initial connection
-    let isAlive = true;
-    socket.on('close', () => {
-      isAlive = false;
-    });
-
-    const sendStats = async () => {
-      if (!isAlive) return;
-      try {
-        const stats = await getSystemStatsPayload();
-        if (socket.readyState === socket.OPEN) {
-          socket.send(JSON.stringify(stats));
-        }
-      } catch (err) {
-        // Silently catch and retry next interval
+  const subscribers = new Set<WebSocket>();
+  let interval: NodeJS.Timeout | undefined;
+  let collecting = false;
+  async function broadcast() {
+    if (collecting) return;
+    collecting = true;
+    try {
+      const payload = JSON.stringify(await getSystemStatsPayload());
+      for (const socket of subscribers) if (socket.readyState === socket.OPEN) socket.send(payload);
+    } catch (error) {
+      fastify.log.warn({ error }, 'Could not collect telemetry');
+    } finally {
+      collecting = false;
+    }
+  }
+  registerTicket(fastify, 'system');
+  fastify.get('/stream', { websocket: true, preValidation: checkTicket('system') }, (socket, req) => {
+    trackSocket(socket, req);
+    subscribers.add(socket);
+    if (!interval) {
+      void broadcast();
+      interval = setInterval(broadcast, 1500);
+    }
+    socket.once('close', () => {
+      subscribers.delete(socket);
+      if (!subscribers.size) {
+        clearInterval(interval);
+        interval = undefined;
       }
-    };
-
-    // Send immediately on connect
-    sendStats();
-
-    // Stream every 1.5 seconds
-    const interval = setInterval(sendStats, 1500);
-
-    socket.on('close', () => {
-      clearInterval(interval);
-    });
-
-    socket.on('error', () => {
-      clearInterval(interval);
     });
   });
 }

@@ -15,6 +15,7 @@ PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
 
 # Ensure config directory is writable by target user (e.g. gamecube)
+python3 /configure.py
 chown -R "${PUID}:${PGID}" /config 2>/dev/null || true
 
 echo "[qBittorrent] Starting qbittorrent-nox as ${PUID}:${PGID} (WebUI port: ${WEBUI_PORT}, Torrenting port: ${TORRENTING_PORT})..."

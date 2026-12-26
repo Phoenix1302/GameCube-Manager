@@ -10,7 +10,7 @@ export async function authRoutes(fastify: FastifyInstance) {
     const initialized = isSystemInitialized();
     return {
       initialized,
-      version: '1.2.4',
+      version: '1.2.5',
       appName: 'GameCube Manager',
     };
   });
@@ -65,6 +65,7 @@ export async function authRoutes(fastify: FastifyInstance) {
     const token = fastify.jwt.sign(
       {
         id: newId,
+        version: 0,
         username: cleanUsername,
         role: 'admin',
       },
@@ -118,6 +119,7 @@ export async function authRoutes(fastify: FastifyInstance) {
     const token = fastify.jwt.sign(
       {
         id: user.id,
+        version: user.session_version,
         username: user.username,
         role: user.role,
       },

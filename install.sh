@@ -23,7 +23,7 @@ echo " ██║  ███╗███████║██╔████╔�
 echo " ██║   ██║██╔══██║██║╚██╔╝██║██╔══╝  ██║     ██║   ██║██╔══██╗██╔══╝  "
 echo " ╚██████╔╝██║  ██║██║ ╚═╝ ██║███████╗╚██████╗╚██████╔╝██████╔╝███████╗"
 echo "  ╚═════╝ ╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝"
-echo -e "                   Steam Machine Control Center v1.2.4${NC}\n"
+echo -e "                   Steam Machine Control Center v1.2.5${NC}\n"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -50,22 +50,9 @@ TARGET_UID="$(id -u "$CURRENT_USER" 2>/dev/null || echo "1000")"
 TARGET_GID="$(id -g "$CURRENT_USER" 2>/dev/null || echo "1000")"
 USER_HOME="$(eval echo "~$CURRENT_USER")"
 
-# Clean up any legacy rootless / user-level quadlets that cause port conflicts
-for legacy_dir in "${USER_HOME}/.config/containers/systemd" "/root/.config/containers/systemd"; do
-    if [ -d "$legacy_dir" ]; then
-        rm -f "${legacy_dir}/gamecube"* 2>/dev/null || true
-    fi
-done
-
-# Stop legacy rootless pod if it was previously running under CURRENT_USER
-if [ "$CURRENT_USER" != "root" ] && [ -S "/run/user/${TARGET_UID}/bus" ]; then
-    sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
-        systemctl --user stop gamecube-pod.service gamecube-web.service gamecube-torrent.service gamecube-proxy.service >/dev/null 2>&1 || true
-    sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
-        systemctl --user daemon-reload >/dev/null 2>&1 || true
-    sudo -u "$CURRENT_USER" env HOME="$USER_HOME" XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" \
-        podman pod rm -f gamecube-pod >/dev/null 2>&1 || true
-fi
+source "$SCRIPT_DIR/deploy/scripts/upgrade-storage.sh"
+exec 9>/run/gamecube-install.lock
+flock -n 9 || { echo 'Another installer is running.' >&2; exit 1; }
 
 # 1. Prerequisites Check
 echo -e "${BLUE}==>${NC} ${BOLD}1. Checking prerequisites...${NC}"
@@ -93,6 +80,15 @@ if command -v firewall-cmd >/dev/null 2>&1 && sudo systemctl is-active --quiet f
     sudo firewall-cmd --reload >/dev/null 2>&1 || true
     echo -e "    ${GREEN}✔${NC} Ports 80, 443, 6882 (TCP/UDP) opened in firewall."
 fi
+
+# Build before changing services or desktop configuration. A failed build must
+# leave the previous installation usable.
+cd "$SCRIPT_DIR"
+GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+podman build --build-arg GIT_COMMIT="$GIT_COMMIT" --build-arg BUILD_DATE="$BUILD_DATE" -t localhost/gamecube-manager:1.2.5 .
+podman build -t localhost/gamecube-torrent:1.2.5 deploy/qbittorrent
+podman build -t localhost/gamecube-proxy:1.2.5 deploy/nginx
 
 # 4. Seamless SteamOS / Gamescope Session Setup & Helper Script
 echo -e "\n${BLUE}==>${NC} ${BOLD}4. Configuring Seamless SteamOS / Gamescope Session & Restart Helper...${NC}"
@@ -165,9 +161,6 @@ EOF
     echo -e "    ${GREEN}✔${NC} Configured SDDM Last Session to: ${CYAN}${GAMESCOPE_SESS}${NC}"
 fi
 
-# Ensure autologin configuration directories are writable by the container desktop user
-sudo chown -R "${CURRENT_USER}:${CURRENT_USER}" /etc/plasmalogin.conf.d /etc/sddm.conf.d 2>/dev/null || true
-sudo chmod -R 775 /etc/plasmalogin.conf.d /etc/sddm.conf.d 2>/dev/null || true
 
 # Passwordless sudo for session switcher
 if [ -d "/etc/sudoers.d" ]; then
@@ -237,7 +230,9 @@ else
     DOWNLOADS_DIR="${USER_HOME}/Downloads/GameCube"
 fi
 
-mkdir -p "$DOWNLOADS_DIR"
+if [[ ! -d $DOWNLOADS_DIR ]]; then
+    install -d -o "$TARGET_UID" -g "$TARGET_GID" "$DOWNLOADS_DIR"
+fi
 echo -e "    ${GREEN}✔${NC} Torrent Downloads folder: ${CYAN}${DOWNLOADS_DIR}${NC}"
 
 # Detect Third-Party Games Directory (/mnt/game_data/Games)
@@ -252,32 +247,15 @@ else
     GAMES_DIR="${USER_HOME}/Games"
 fi
 
-mkdir -p "$GAMES_DIR"
+if [[ ! -d $GAMES_DIR ]]; then
+    install -d -o "$TARGET_UID" -g "$TARGET_GID" "$GAMES_DIR"
+fi
 echo -e "    ${GREEN}✔${NC} Third-party Games folder: ${CYAN}${GAMES_DIR}${NC}"
 
-# 5. Build Container Images
-echo -e "\n${BLUE}==>${NC} ${BOLD}5. Building system-wide container images...${NC}"
-cd "$SCRIPT_DIR"
-
-GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
-BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo -e "    - Target version: ${CYAN}v1.2.4${NC} (commit: ${CYAN}${GIT_COMMIT}${NC}, built: ${BUILD_DATE})"
-
-echo -e "    - Building ${BOLD}gamecube-manager:1.2.4${NC} (Frontend + Backend)..."
-podman build \
-    --build-arg GIT_COMMIT="${GIT_COMMIT}" \
-    --build-arg BUILD_DATE="${BUILD_DATE}" \
-    -t localhost/gamecube-manager:1.2.4 .
-
-echo -e "    - Building ${BOLD}gamecube-torrent:1.2.4${NC} (Headless qBittorrent)..."
-podman build -t localhost/gamecube-torrent:1.2.4 deploy/qbittorrent
-
-echo -e "    - Building ${BOLD}gamecube-proxy:1.2.4${NC} (Nginx SSL Reverse Proxy)..."
-podman build -t localhost/gamecube-proxy:1.2.4 deploy/nginx
-
-echo -e "    ${GREEN}✔${NC} All container images built successfully."
 
 # 6. Install Systemd Quadlets (System-wide: /etc/containers/systemd)
+mkdir -p /var/backups
+prepare_upgrade
 echo -e "\n${BLUE}==>${NC} ${BOLD}6. Installing system-wide systemd Quadlets...${NC}"
 QUADLET_DIR="/etc/containers/systemd"
 mkdir -p "$QUADLET_DIR"
@@ -310,10 +288,12 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-web
 Pod=gamecube.pod
-Image=localhost/gamecube-manager:1.2.4
+Image=localhost/gamecube-manager:1.2.5
 PodmanArgs=--pid=host
 Volume=/:/host_root:rslave
-Volume=gamecube-data:/app/backend/data:rw
+Volume=${DATA_VOLUME}:/app/backend/data:rw
+Volume=${CREDENTIAL_VOLUME}:/run/gamecube:ro
+Volume=${DOWNLOADS_DIR}:/downloads:rw
 ${GAME_DATA_VOL}
 Environment=PORT=3000
 Environment=HOST=127.0.0.1
@@ -324,6 +304,7 @@ Environment=STEAM_LIBRARY_PATH=/host_root${STEAM_LIBRARY}
 Environment=CUSTOM_GAMES_PATH=${GAMES_DIR}
 Environment=STEAM_UID=${TARGET_UID}
 Environment=STEAM_GID=${TARGET_GID}
+${WEB_ENV_FILE}
 Environment=QBITTORRENT_URL=http://127.0.0.1:8085
 SecurityLabelDisable=true
 
@@ -344,9 +325,11 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-torrent
 Pod=gamecube.pod
-Image=localhost/gamecube-torrent:1.2.4
+Image=localhost/gamecube-torrent:1.2.5
 Volume=${DOWNLOADS_DIR}:/downloads:rw
-Volume=gamecube-torrent-config:/config:rw
+Volume=${PROFILE_VOLUME}:/config:rw
+Volume=${CREDENTIAL_VOLUME}:/run/gamecube:rw
+Volume="${GAMES_DIR}:${GAMES_DIR}:rw"
 ${GAME_DATA_VOL}
 Environment=PUID=${TARGET_UID}
 Environment=PGID=${TARGET_GID}
@@ -369,8 +352,8 @@ Requires=gamecube-pod.service
 [Container]
 ContainerName=gamecube-proxy
 Pod=gamecube.pod
-Image=localhost/gamecube-proxy:1.2.4
-Volume=gamecube-certs:/etc/nginx/certs:rw
+Image=localhost/gamecube-proxy:1.2.5
+Volume=${CERT_VOLUME}:/etc/nginx/certs:rw
 
 [Service]
 Restart=always
@@ -412,14 +395,14 @@ HEALTHY=false
 HEALTH_JSON=""
 for i in {1..30}; do
     HEALTH_JSON="$(curl -skL --fail "http://127.0.0.1/api/health" 2>/dev/null || curl -skL --fail "https://127.0.0.1/api/health" 2>/dev/null || true)"
-    if [ -n "$HEALTH_JSON" ]; then
+    if [[ $HEALTH_JSON == *'"version":"1.2.5"'* && $HEALTH_JSON == *"\"commit\":\"${GIT_COMMIT}\""* ]]; then
         HEALTHY=true
         break
     fi
     sleep 1
 done
 
-BUILT_IMG_ID="$(podman image inspect --format '{{.Id}}' localhost/gamecube-manager:1.2.4 2>/dev/null || true)"
+BUILT_IMG_ID="$(podman image inspect --format '{{.Id}}' localhost/gamecube-manager:1.2.5 2>/dev/null || true)"
 RUNNING_IMG_ID="$(podman inspect --format '{{.Image}}' gamecube-web 2>/dev/null || true)"
 
 if [ -n "$BUILT_IMG_ID" ] && [ -n "$RUNNING_IMG_ID" ] && [ "$BUILT_IMG_ID" != "$RUNNING_IMG_ID" ]; then
@@ -435,8 +418,10 @@ if [ "$HEALTHY" = true ] && [ "$GIT_COMMIT" != "unknown" ]; then
     fi
 fi
 
-# Clean up old dangling images from previous builds
-podman image prune -f >/dev/null 2>&1 || true
+if [[ $HEALTHY != true ]]; then echo 'New build did not pass health verification.' >&2; exit 1; fi
+podman exec gamecube-web node --input-type=module -e 'import {db} from "./dist/db/index.js"; if(db.pragma("quick_check",{simple:true})!=="ok") process.exit(1)'
+podman exec gamecube-torrent test -s /config/qBittorrent/config/qBittorrent.conf
+trap - EXIT
 
 LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")"
 

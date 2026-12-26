@@ -2,6 +2,7 @@ import { FastifyInstance } from 'fastify';
 import axios from 'axios';
 import { settingsQueries } from '../db/index.js';
 import { config } from '../config.js';
+import { qbPassword } from '../services/qbCredentials.js';
 import { authenticate, getAuthUser } from '../middleware/auth.js';
 import {
   getFullCacheStats,
@@ -18,13 +19,21 @@ function buildUserSettingsPayload(userId: number) {
   return {
     settings: {
       rutracker_url: userSettings.rutracker_url || settingsQueries.get('rutracker_url', 'https://rutracker.org'),
-      rutracker_cookie: userSettings.rutracker_cookie || settingsQueries.get('rutracker_cookie', ''),
       rutracker_download_mode: userSettings.rutracker_download_mode || settingsQueries.get('rutracker_download_mode', 'magnet'),
       rutracker_user_agent: userSettings.rutracker_user_agent || settingsQueries.get('rutracker_user_agent', ''),
       steamgriddb_api_key: personalSgdbKey,
       qbittorrent_url: 'http://127.0.0.1:8085',
     },
     steamgriddbHasGlobalKey: globalSgdbKey.length > 0,
+    cookieSource: settingsQueries.get(`user:${userId}:rutracker_cookie`) ? 'personal' : settingsQueries.get('rutracker_cookie') ? 'global' : 'none',
+  };
+}
+
+function adminSettings() {
+  const { rutracker_cookie, ...settings } = settingsQueries.getAll();
+  return {
+    settings: { ...settings, qbittorrent_pass: qbPassword() },
+    cookieSource: rutracker_cookie ? 'global' : 'none',
   };
 }
 
@@ -35,13 +44,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
   fastify.get('/', async (request) => {
     const user = getAuthUser(request);
     if (user.role === 'admin') {
-      const settings = settingsQueries.getAll();
-      return {
-        settings: {
-          ...settings,
-          rutracker_user_agent: settings.rutracker_user_agent || '',
-        },
-      };
+      return adminSettings();
     }
 
     // Regular users: return personal settings + global SteamGridDB availability flag without leaking admin secrets
@@ -97,7 +100,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     if (user.role === 'admin') {
       const allowedUserSyncKeys = ['rutracker_cookie', 'rutracker_download_mode', 'rutracker_url', 'rutracker_user_agent'];
       for (const [key, value] of Object.entries(body)) {
-        if (typeof value === 'string') {
+        if (typeof value === 'string' && !key.startsWith('user:')) {
           settingsQueries.set(key, value.trim());
           if (allowedUserSyncKeys.includes(key)) {
             settingsQueries.setUserSetting(user.id, key, value.trim());
@@ -106,10 +109,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       }
       return {
         message: 'Settings saved successfully',
-        settings: {
-          ...settingsQueries.getAll(),
-          rutracker_user_agent: settingsQueries.get('rutracker_user_agent', ''),
-        },
+        ...adminSettings(),
       };
     }
 
@@ -130,8 +130,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     const userPayload = buildUserSettingsPayload(user.id);
     return {
       message: 'Личные настройки успешно сохранены',
-      settings: userPayload.settings,
-      steamgriddbHasGlobalKey: userPayload.steamgriddbHasGlobalKey,
+      ...userPayload,
     };
   });
 

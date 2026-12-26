@@ -1,6 +1,9 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
+import { userQueries } from '../db/index.js';
 
 export interface JwtPayload {
+  version?: number;
+  exp?: number;
   id: number;
   username: string;
   role: 'admin' | 'user';
@@ -26,6 +29,10 @@ export function getAuthUser(request: FastifyRequest): JwtPayload {
 export async function authenticate(request: FastifyRequest, reply: FastifyReply) {
   try {
     await request.jwtVerify();
+    const claims = getAuthUser(request);
+    const user = userQueries.getById(claims.id);
+    if (!user || user.session_version !== (claims.version ?? 0)) throw new Error('Session revoked');
+    request.user = { ...claims, username: user.username, role: user.role };
   } catch (err) {
     return reply.status(401).send({
       statusCode: 401,

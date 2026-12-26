@@ -2,6 +2,7 @@ import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import fs from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
+import { stagedReplace, transfer } from '../utils/fileOperations.js';
 import { config } from '../config.js';
 import { settingsQueries } from '../db/index.js';
 import { authenticate, getAuthUser, JwtPayload } from '../middleware/auth.js';
@@ -34,6 +35,12 @@ function getHostRoot(): string {
   return settingsQueries.get('host_root', config.hostRoot);
 }
 
+function pathsOverlap(first: string, second: string) {
+  const a = getRealOrCanonicalPath(first);
+  const b = getRealOrCanonicalPath(second);
+  return isInsideOrEqual(a, b) || isInsideOrEqual(b, a);
+}
+
 export function toDisplayPath(internalPath: string): string {
   const hostRoot = getHostRoot();
   if (hostRoot && hostRoot !== '/' && internalPath.startsWith(hostRoot)) {
@@ -55,6 +62,9 @@ export function resolveFullPath(relOrAbsPath: string): string {
   }
 
   const cleanRel = relOrAbsPath.replace(/^[/\\]+/, '');
+  if ((relOrAbsPath === '/downloads' || relOrAbsPath.startsWith('/downloads/')) && fs.existsSync('/downloads')) {
+    return path.resolve(relOrAbsPath);
+  }
   const withHostRoot = path.resolve(hostRoot, cleanRel);
 
   // 1. If withHostRoot exists on the host filesystem, ALWAYS return it!
@@ -104,7 +114,7 @@ export function getUserAllowedRoots(): string[] {
   // and /downloads if it exists
   const altDownloads = '/downloads';
   try {
-    if (fs.existsSync(altDownloads) || fs.existsSync(resolveFullPath(altDownloads))) {
+    if (fs.existsSync(altDownloads) || fs.existsSync(path.join(getHostRoot(), 'downloads'))) {
       roots.push(altDownloads);
     }
   } catch {}
@@ -134,29 +144,18 @@ export function isInsideOrEqual(childPath: string, parentPath: string): boolean 
  * Prevents escaping through symlinks.
  */
 export function getRealOrCanonicalPath(targetPath: string): string {
-  try {
-    if (fs.existsSync(targetPath)) {
-      return fs.realpathSync(targetPath);
-    }
-  } catch {}
-
   let current = path.resolve(targetPath);
   const segments: string[] = [];
   while (current && !fs.existsSync(current)) {
+    // A dangling symlink is not a safe parent of a newly created file.
+    if (fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw Object.assign(new Error('Broken symbolic link'), { statusCode: 403 });
     const parent = path.dirname(current);
     if (parent === current) break;
     segments.unshift(path.basename(current));
     current = parent;
   }
 
-  try {
-    if (fs.existsSync(current)) {
-      const realParent = fs.realpathSync(current);
-      return path.resolve(realParent, ...segments);
-    }
-  } catch {}
-
-  return path.resolve(targetPath);
+  return path.resolve(fs.realpathSync(current), ...segments);
 }
 
 /**
@@ -352,6 +351,18 @@ export function findRealSteamCommonDir(): string {
 export async function filesRoutes(fastify: FastifyInstance) {
   // File operations require valid authenticated user
   fastify.addHook('preHandler', authenticate);
+  // Mutations span multiple asynchronous filesystem calls. Reject overlapping
+  // requests rather than allowing another writer to remove a staging directory.
+  let writer: FastifyRequest | undefined;
+  fastify.addHook('preHandler', async (request, reply) => {
+    if (request.method === 'GET' || request.method === 'HEAD') return;
+    if (writer) return reply.code(409).send({ message: 'Дождитесь завершения другой файловой операции' });
+    writer = request;
+  });
+  fastify.addHook('onSend', async (request, _reply, payload) => {
+    if (writer === request) writer = undefined;
+    return payload;
+  });
 
   // Get accessible roots and default path for the current user
   fastify.get('/roots', async (request: FastifyRequest): Promise<RootsResponse> => {
@@ -419,6 +430,7 @@ export async function filesRoutes(fastify: FastifyInstance) {
     // Auto-create default games path if missing so user doesn't encounter a 404
     if (!isAdmin && (targetPath === defaultGamesPath || fullPath === resolveFullPath(defaultGamesPath))) {
       if (!fs.existsSync(fullPath)) {
+        if (!isPathAllowedForUser(user, fullPath)) return reply.code(403).send({ error: 'Forbidden' });
         try {
           await fs.promises.mkdir(fullPath, { recursive: true });
         } catch {}
@@ -583,7 +595,9 @@ export async function filesRoutes(fastify: FastifyInstance) {
       await fs.promises.mkdir(parentDir, { recursive: true });
     }
 
-    await fs.promises.writeFile(fullPath, content, 'utf-8');
+    const destination = getRealOrCanonicalPath(fullPath);
+    const mode = fs.statSync(destination, { throwIfNoEntry: false })?.mode;
+    await stagedReplace(destination, staged => fs.promises.writeFile(staged, content, { mode }));
     return { message: 'File saved successfully', path: fullPath };
   });
 
@@ -659,16 +673,9 @@ export async function filesRoutes(fastify: FastifyInstance) {
       await fs.promises.mkdir(targetDir, { recursive: true });
     }
 
-    try {
-      await fs.promises.rename(resolvedOld, resolvedNew);
-    } catch (err: any) {
-      if (err?.code === 'EXDEV' || (typeof err?.message === 'string' && err.message.includes('cross-device'))) {
-        await fs.promises.cp(resolvedOld, resolvedNew, { recursive: true, force: true });
-        await fs.promises.rm(resolvedOld, { recursive: true, force: true });
-      } else {
-        throw err;
-      }
-    }
+    if (user.role !== 'admin' && isAtUserRoot(user, resolvedNew)) return reply.code(403).send({ error: 'Cannot replace root' });
+    if (pathsOverlap(resolvedOld, resolvedNew)) return reply.code(400).send({ error: 'Overlapping paths' });
+    await transfer(resolvedOld, resolvedNew, true, true);
 
     return { message: 'Item renamed / moved successfully', from: resolvedOld, to: resolvedNew };
   });
@@ -754,7 +761,6 @@ export async function filesRoutes(fastify: FastifyInstance) {
           message: `Элемент "${path.basename(target)}" уже существует в целевой папке. Заменить его?`,
         });
       }
-      await fs.promises.rm(target, { recursive: true, force: true });
     }
 
     const targetDir = path.dirname(target);
@@ -762,7 +768,9 @@ export async function filesRoutes(fastify: FastifyInstance) {
       await fs.promises.mkdir(targetDir, { recursive: true });
     }
 
-    await fs.promises.cp(resolvedSource, target, { recursive: true, force: true });
+    if (user.role !== 'admin' && isAtUserRoot(user, target)) return reply.code(403).send({ error: 'Cannot replace root' });
+    if (pathsOverlap(resolvedSource, target)) return reply.code(400).send({ error: 'Overlapping paths' });
+    await transfer(resolvedSource, target, false, overwrite === true);
 
     return {
       message: 'Item copied successfully',
@@ -851,7 +859,6 @@ export async function filesRoutes(fastify: FastifyInstance) {
           message: `Элемент "${path.basename(target)}" уже существует в целевой папке. Заменить его?`,
         });
       }
-      await fs.promises.rm(target, { recursive: true, force: true });
     }
 
     const targetDir = path.dirname(target);
@@ -859,16 +866,9 @@ export async function filesRoutes(fastify: FastifyInstance) {
       await fs.promises.mkdir(targetDir, { recursive: true });
     }
 
-    try {
-      await fs.promises.rename(resolvedSource, target);
-    } catch (err: any) {
-      if (err?.code === 'EXDEV' || (typeof err?.message === 'string' && err.message.includes('cross-device'))) {
-        await fs.promises.cp(resolvedSource, target, { recursive: true, force: true });
-        await fs.promises.rm(resolvedSource, { recursive: true, force: true });
-      } else {
-        throw err;
-      }
-    }
+    if (user.role !== 'admin' && (isAtUserRoot(user, target) || isAtUserRoot(user, resolvedSource))) return reply.code(403).send({ error: 'Cannot move or replace root' });
+    if (pathsOverlap(resolvedSource, target)) return reply.code(400).send({ error: 'Overlapping paths' });
+    await transfer(resolvedSource, target, true, overwrite === true);
 
     return {
       message: 'Item moved successfully',
@@ -989,7 +989,10 @@ export async function filesRoutes(fastify: FastifyInstance) {
         if (!fs.existsSync(targetDir)) {
           await fs.promises.mkdir(targetDir, { recursive: true });
         }
-        await pipeline(part.file, fs.createWriteStream(destination));
+        await stagedReplace(getRealOrCanonicalPath(destination), async staged => {
+          await pipeline(part.file, fs.createWriteStream(staged));
+          if (part.file.truncated) throw Object.assign(new Error('File too large'), { statusCode: 413 });
+        });
       }
     }
 

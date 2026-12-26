@@ -14,7 +14,7 @@ import {
   Gauge,
   Radio,
 } from 'lucide-react';
-import { api } from '../services/api';
+import { adminSocket } from '../services/api';
 import { SystemStats } from '../types';
 import {
   ResourceAreaChart,
@@ -135,17 +135,19 @@ export const AdminMonitoring: React.FC = () => {
   };
 
   useEffect(() => {
-    // Initial fetch via HTTP snapshot
-    api.get('/system/stats').then((res) => {
-      handleIncomingStats(res.data);
-    }).catch(() => {});
-
-    // Setup WebSocket stream
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/api/system/stream`;
-
-    function connectWs() {
-      const ws = new WebSocket(wsUrl);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    function retry() {
+      if (!controller.signal.aborted) timer = setTimeout(connectWs, 3000);
+    }
+    async function connectWs() {
+      let ws: WebSocket;
+      try {
+        ws = await adminSocket('system', controller.signal);
+      } catch {
+        retry();
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -162,7 +164,7 @@ export const AdminMonitoring: React.FC = () => {
       ws.onclose = () => {
         setConnected(false);
         // Auto-reconnect in 3s
-        setTimeout(connectWs, 3000);
+        retry();
       };
 
       ws.onerror = () => {
@@ -173,6 +175,8 @@ export const AdminMonitoring: React.FC = () => {
     connectWs();
 
     return () => {
+      controller.abort();
+      clearTimeout(timer);
       if (wsRef.current) {
         wsRef.current.close();
       }
